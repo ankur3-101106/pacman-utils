@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+- Align the README, developer guidance, and security policy with current source behavior; add configuration examples, installation/update/removal details, and explicit mirror-workflow limitations.
+- Label the historical dashboard screenshot and replace the machine-local source link.
+
+### Fixed
+- Build the installer with locked dependencies and an explicit target directory, preserve existing installations on copy failure, and skip installation when no confirmation can be read.
+- Honor native confirmation settings in embedded installers and preserve Homebrew user configuration when uninstallation fails or is cancelled; add installer regression tests to CI.
+- Deliver command completion callbacks even when result feedback is attached, and retain the originating screen during embedded commands.
+- Route dashboard upgrades, database refreshes, and cache cleaning through transaction previews; enforce dry-run mode at command queueing and launch.
+- Generate mirror candidates in private temporary workspaces and apply rankings and backup restores through atomic replacement with destination metadata and required safety backups.
+- Refuse native ranking backends that cannot produce a separate preview candidate.
+- Prepare transaction checks and previews in background jobs; run backup privilege prompts through the embedded runner.
+- Make runner color assertions respect `NO_COLOR`.
+
 ## [2.3.0] - 2026-10-31
 
 ### Added
@@ -18,18 +34,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Multi-Backend Ranking Engine (`src/mirrors/ranking.rs`)**:
   - Reflector backend for Arch Linux with country filtering, protocol restrictions, sorting, and age limits.
   - Verified `rate-mirrors` provider integration with argument safety and output validation.
-  - Native tooling adapter interface for distribution-specific ranking tools (e.g. Manjaro `pacman-mirrors`).
+  - Native tooling adapter interface for distribution-specific ranking tools. The current source refuses backends that cannot produce a separate candidate; Manjaro selects `rate-mirrors` when `pacman-mirrors` is absent; detected native ranking is currently refused.
   - Pre-application candidate validation in Rust, protecting system files against empty output, invalid URLs, or failed rankings.
 - **Real-Time Mirror Benchmarking (`src/mirrors/benchmark.rs`)**:
   - Live reachability, HTTP status, latency (ms), and download throughput (KB/s) measurements.
-  - Bounded concurrency and bounded timeouts with instantaneous user cancellation (<kbd>Esc</kbd>).
+  - Sequential benchmarking with bounded curl request timeouts; cancellation is checked between mirrors (<kbd>Esc</kbd> leaves the view).
 - **Mirrorlist Backup & Safe Restoration (`src/mirrors/backup.rs`)**:
   - Automated timestamped backups (`<filename>.bak.<timestamp>`) prior to any file modification.
   - History viewer, backup file integrity validation, and atomic restoration.
 - **Interactive TUI Mirror Management Screen (`src/screens/mirrors.rs`)**:
   - Main provider overview table with live detection and backend status indicators.
   - Detailed provider inspector showing associated repos, resolved paths, and active mirror lists.
-  - Interactive bulk ranking workflow with provider multi-selection and independent error isolation.
+  - Bulk provider selection and queued generation commands. The current workflow retains a single pending plan; rank providers individually to complete validation and application for each.
   - User-registered custom provider management stored in `~/.config/archman/custom_mirrors.conf`.
 
 - **Integrated Repository Actions inside Mirror Management (`src/screens/mirrors.rs` & `src/screens/registry.rs`)**:
@@ -49,11 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added structured tabular column headers (`Backup File`, `Created / Modified`, `Mirrors`, `Size`) to the TUI backup history viewer.
   - Formatted confirmation restore prompts with clean human-readable date and time.
   - Deleting a backup (<kbd>d</kbd>/<kbd>x</kbd>/<kbd>Delete</kbd>) immediately deletes the archive file on disk and clears it from the backup list in live time without truncating the screen stack or popping back to the dashboard.
-  - Creating a backup (<kbd>b</kbd>) immediately inserts the new archive at the top of the backup list in live time.
+  - Backup creation (<kbd>b</kbd>) is available from mirror management. The current source runs creation through the embedded runner and refreshes history after completion.
 
 ### Fixed
 - **Process Interruption via Ctrl+C (`src/app.rs`)**:
-  - Routed <kbd>Ctrl</kbd>+<kbd>C</kbd> while an external command is actively running directly to the embedded runner pane ([`RunPane::handle_key`](file:///home/ankur/github/pacman-utils/src/screens/runpane.rs#L268-L270)).
+  - Routed <kbd>Ctrl</kbd>+<kbd>C</kbd> while an external command is actively running directly to the embedded runner pane ([`RunPane::handle_key`](src/screens/runpane.rs)).
   - Forwards `SIGINT` (`\x03`) to child processes (e.g. `pacman`, `yay`, `reflector`, `rate-mirrors`), allowing long-running operations to be safely interrupted without terminating `archman`.
   - Preserved global <kbd>Ctrl</kbd>+<kbd>C</kbd> application exit when no command is running.
 

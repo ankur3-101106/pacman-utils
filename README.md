@@ -32,7 +32,21 @@
 
 ## 📦 Installation
 
-### Quick Install *(Recommended)*
+This README describes the current source checkout. Changes awaiting release are listed under [Unreleased in the changelog](CHANGELOG.md#unreleased); previously downloaded binaries may behave differently.
+
+### Requirements
+
+Run on Arch Linux or a compatible Linux distribution with `pacman` and a real interactive terminal. Build from source on the destination machine when a matching release binary is unavailable. The provider registry recognizes several distributions and repository providers; recognition alone does not establish full system compatibility.
+
+For source installation, install the build tools first:
+
+```bash
+sudo pacman -S --needed base-devel rust git curl
+```
+
+Run the installer as your normal user. It requests `sudo` only for installation to `/usr/local/bin/archman`.
+
+### Quick Install
 
 Install `archman` system-wide with a single command:
 
@@ -41,7 +55,15 @@ curl -fsSL https://raw.githubusercontent.com/ankur3-101106/pacman-utils/main/ins
 ```
 
 > [!TIP]
-> This command downloads and executes `install.sh`, compiles the optimized release binary via `cargo`, and installs it to `/usr/local/bin/archman`.
+> This command downloads and executes `install.sh`, builds an optimized binary using the lockfile, and asks whether to install it to `/usr/local/bin/archman`. If a temporary clone was used and installation is declined or no terminal is available, it saves `./archman` in the current directory.
+
+To explicitly accept installation without the installer prompt:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ankur3-101106/pacman-utils/main/install.sh | bash -s -- --yes
+```
+
+`sudo` may still request your password. Review the script in a local clone if you prefer to inspect it before execution.
 
 ### Build from Source (Local Clone)
 
@@ -53,11 +75,34 @@ cd pacman-utils
 
 ### Direct Release Binary
 
-Pre-compiled standalone binaries are also available directly on the [Releases](https://github.com/ankur3-101106/pacman-utils/releases) page:
+Check the [Releases](https://github.com/ankur3-101106/pacman-utils/releases) page for downloadable assets. If a release supplies an `archman` binary, verify that its architecture and Linux runtime requirements match your machine before installing the downloaded file:
 
 ```bash
-sudo curl -fsSL https://github.com/ankur3-101106/pacman-utils/releases/latest/download/archman -o /usr/local/bin/archman && sudo chmod +x /usr/local/bin/archman
+file ./archman
+sudo sh -c '
+  set -eu
+  stage=$(mktemp /usr/local/bin/archman.XXXXXX)
+  trap '\''rm -f -- "$stage"'\'' EXIT
+  trap '\''exit 1'\'' HUP INT TERM
+  install -m 755 -- "$1" "$stage"
+  mv -fT -- "$stage" /usr/local/bin/archman
+' archman-install ./archman
+archman --version
 ```
+
+The repository CI builds and checks a binary on Ubuntu; it does not publish release assets or promise a portable static binary. Source builds use your local toolchain and runtime.
+
+### Update or Uninstall
+
+To update a source installation, update your clone and run `./install.sh` again. The installer stages the new binary beside the destination and replaces it atomically. `CARGO_TARGET_DIR` is honored for build output; the install destination remains `/usr/local/bin/archman`.
+
+To remove an installation made by this installer:
+
+```bash
+sudo rm -- /usr/local/bin/archman
+```
+
+User settings, favorites, and logs remain in `~/.config/archman/`; remove that directory separately if you also want to discard them.
 
 ---
 
@@ -65,7 +110,7 @@ sudo curl -fsSL https://github.com/ankur3-101106/pacman-utils/releases/latest/do
 
 **archman** is a native **Rust** TUI (built on [ratatui](https://github.com/ratatui/ratatui) + [crossterm](https://github.com/crossterm-rs/crossterm)) inspired by [LinUtil](https://github.com/ChrisTitusTech/linutil). Everything lives in one cohesive dashboard:
 
-- 🗂️ **Category Sidebar:** Instant switching with live system telemetry (kernel, uptime, CPU, RAM, updates)
+- 🗂️ **Category Sidebar:** Category switching with a startup summary of CPU model, total RAM, root disk capacity, and GPU
 - 📋 **Flat Action List:** Curated maintenance and package operations with real-time descriptions
 - 🔍 **Global Fuzzy Search:** Filter and launch any action across categories in milliseconds
 - 💻 **Embedded Command Runner:** Pacman, AUR helpers (`yay`/`paru`), and `reflector` execute directly inside the pane, forwarding keystrokes (`sudo` passwords, `[Y/n]` prompts) in real-time
@@ -87,8 +132,10 @@ sudo curl -fsSL https://github.com/ankur3-101106/pacman-utils/releases/latest/do
 <br />
 
 <p align="center">
-  <img src="img/snapshot.png" alt="archman dashboard — category sidebar, action list, live system info and command list" width="100%" />
+  <img src="img/snapshot.png" alt="archman v2.2.1 dashboard — category sidebar, action list, system summary and command list" width="100%" />
 </p>
+
+*Screenshot from v2.2.1; current mirror management and some labels differ.*
 
 ---
 
@@ -99,8 +146,8 @@ sudo curl -fsSL https://github.com/ankur3-101106/pacman-utils/releases/latest/do
 | 📦 | **Packages** | Install (official + AUR, dry-run mode), search, remove (3 strategies), browse, file ownership, package info, history, transaction log, reinstall, orphans, export/import lists |
 | 🛡 | **Preflight & Preview** | Preflight safety checks (database lock, active PIDs, disk space, privileges, network) and non-destructive transaction previews before execution |
 | ⬆ | **System** | Update check (`checkupdates`), database refresh, full upgrades via pacman or your AUR helper |
-| 🧹 | **Maintenance** | Cache cleaning (`paccache -rkN`, `-Sc`, `-Scc`), safe `db.lck` removal |
-| 🌍 | **Mirrors & Repos** | Provider-aware mirror management (12 distributions), Reflector & `rate-mirrors` ranking, real-time benchmarking, backup/restore, bulk ranking, custom providers |
+| 🧹 | **Maintenance** | Cache cleaning (`paccache -rkN`, `-Sc`, `-Scc`), `db.lck` inspection and manual removal |
+| 🌍 | **Mirrors & Repos** | Mirror discovery for 12 built-in providers, Reflector & `rate-mirrors` ranking, real-time benchmarking, backup/restore, bulk selection, custom providers |
 | 📊 | **Information** | System dashboard, dependency check with one-key installs |
 | ⭐ | **Extras** | Favorite packages, 13 curated package groups (incl. BlackArch pentesting tools), list import, Homebrew (`brew`) installer & uninstaller |
 | ⚙ | **Settings** | AUR helper (`yay`/`paru`), dry-run mode, independent confirmation controls, logging, cache retention |
@@ -109,16 +156,18 @@ sudo curl -fsSL https://github.com/ankur3-101106/pacman-utils/releases/latest/do
 
 ## 🛡 Preflight Checks & Transaction Preview
 
-Before performing state-altering package actions, `archman` executes preflight validation and displays an interactive **Transaction Preview**:
+Install/remove/reinstall/orphan-removal transactions, full upgrades, database refreshes, and cache cleaning use an interactive **Transaction Preview**. Checks and package-manager preview commands run in a background job; execution stays disabled until preparation finishes. Package groups, favorites, imports, dependency installers, and repository setup can queue commands directly and do not all provide this transaction screen.
 
 - **Preflight Checks:**
-  - **Database Lock:** Verifies `/var/lib/pacman/db.lck` is not present, inspecting `/proc` for active pacman processes. Blocks if locked.
-  - **Executables:** Confirms required binaries (`pacman`, `sudo`, `yay`, `paru`) exist in `PATH`. Blocks if missing.
+  - **Database Lock:** Verifies `/var/lib/pacman/db.lck` is not present, checking for active pacman processes. Blocks if locked.
+  - **Executables:** Checks the selected command and, for `sudo`, its first executable argument in `PATH`. Blocks if missing.
   - **Root / Sudo:** Checks for root privileges or cached `sudo` credentials. Warns if password prompt will be required.
   - **Network:** Detects network interface state for operations requiring remote mirrors.
-  - **Disk Space:** Evaluates root partition free space (blocks if < 100 MB, warns if < 1 GB).
+  - **Disk Space:** Evaluates root partition free space (blocks if < 100 MiB, warns if < 1 GiB).
   - **Target Safety:** Rejects invalid shell characters or empty target specifications.
-- **Transaction Preview:** Runs non-destructive `pacman --print` to inspect resolved targets and download URLs. Honest preview limitations are noted when using AUR helpers or operations where non-destructive simulation is unsupported.
+- **Transaction Preview:** Runs non-destructive `pacman --print` to inspect resolved targets and download URLs. Preview limitations are noted when using AUR helpers or operations where non-destructive simulation is unsupported.
+
+The Lock File screen shows detected pacman processes but still permits manual lock removal. Only remove `db.lck` after verifying that no package transaction is active.
 
 ---
 
@@ -130,13 +179,13 @@ Confirmation controls are strictly separated for safety and flexibility:
 |---|---|---|
 | `CONFIRM_ACTIONS` | Controls whether **archman's TUI** prompts for confirmation before launching operations | `true` |
 | `NATIVE_CONFIRM` | Controls whether the **underlying package manager** (`pacman`/`yay`/`paru`) prompts natively (when `false`, appends `--noconfirm` to supported transactions) | `true` |
-| `DRY_RUN` | Simulates execution without modifying packages or system state | `false` |
+| `DRY_RUN` | Shows transaction previews and blocks queued interactive commands | `false` |
 
 ---
 
 ## 🌍 Provider-Aware Mirror Management
 
-`archman` features a complete, distribution-aware mirror manager that replaces the traditional single-mirrorlist assumption with independent discovery and management across repository providers.
+`archman` includes a provider-aware mirror manager that replaces the traditional single-mirrorlist assumption with independent discovery and management across repository providers.
 
 ### Supported Built-in Providers
 
@@ -152,7 +201,7 @@ Confirmation controls are strictly separated for safety and flexibility:
 | Chaotic-AUR | `chaotic-aur` | rate-mirrors | Pre-built automated AUR binaries |
 | Arch Linux CN | `archlinuxcn` | rate-mirrors | Community Chinese localized packages |
 | EndeavourOS | `endeavouros` | rate-mirrors | EndeavourOS desktop packages |
-| Manjaro | `manjaro` | rate-mirrors / pacman-mirrors | Manjaro branch repositories |
+| Manjaro | `manjaro` | rate-mirrors / native detection (see limitation below) | Manjaro branch repositories |
 | RebornOS | `rebornos` | rate-mirrors | RebornOS desktop distribution |
 
 ### Key Capabilities
@@ -163,29 +212,29 @@ Confirmation controls are strictly separated for safety and flexibility:
   - Distinguishes exact statuses: `Detected`, `Not Configured`, `Partially Configured`, `Missing Mirrorlist`, `Backend Unavailable`, and `Unsupported`.
 - **Multi-Backend Ranking Engine:**
   - **Reflector Adapter:** Country filtering, protocols (HTTPS), latest mirrors, sorting criteria, and maximum mirror age.
-  - **rate-mirrors Integration:** Verified distribution subcommands, timeout bounds, and country filtering.
-  - **Native Tooling Adapter:** Distribution-native utilities (e.g. `pacman-mirrors` on Manjaro).
+  - **rate-mirrors Integration:** Provider subcommands, output limits, protocol selection, and country filtering. Ranking duration depends on the external tool; archman does not currently apply its `timeout_ms` option.
+  - **Native Tooling:** Native backends that cannot write a separate preview candidate are refused before execution. Manjaro selects native `pacman-mirrors` when it is installed, so ranking is currently refused in that case; otherwise its configured backend is `rate-mirrors`.
 - **Ranking Safety Pipeline:**
   1. Resolves and validates exact target mirrorlist paths.
-  2. Creates timestamped safety backups (`<mirrorlist>.bak.<timestamp>`).
-  3. Generates candidate mirror output to a secure temporary file.
-  4. Validates candidate syntax, non-emptiness, and URLs in Rust before touching system files.
-  5. Displays candidate change preview and requires user confirmation.
-  6. Atomically replaces target file, preserving permissions and ownership.
-  7. Safely cleans up temporary files.
+  2. Creates a private temporary workspace and exclusively creates the candidate file.
+  3. Generates candidate mirror output inside that workspace.
+  4. Checks for non-empty output and active `Server` entries with supported URL prefixes before modifying the destination. These checks do not establish mirror availability or package authenticity.
+  5. Shows the validated mirror count and destination, and requests confirmation when `CONFIRM_ACTIONS=true`. A full candidate diff is not shown in this step.
+  6. Stages the candidate beside the destination, preserves destination permissions and ownership, creates a timestamped safety backup, and atomically replaces the target.
+  7. Cleans up staging files on failure and releases the candidate workspace on completion or cancellation.
 - **Real-Time Mirror Benchmarking:**
-  - Collects HTTP status, response latency (ms), and download throughput (KB/s) per mirror.
-  - Bounded concurrency and bounded timeouts prevent network saturation.
-  - Live cancellation token support (<kbd>Esc</kbd>) to stop benchmarks immediately.
-  - Tested individually, per-mirrorlist, or across all detected providers.
+  - With `curl`, collects HTTP status, connection latency (ms), and download throughput (KB/s). Without `curl`, the fallback only tests TCP connectivity; its displayed success status does not represent an HTTP response.
+  - Tests one mirror at a time. The `curl` path uses a 3-second connection timeout and a 5-second total timeout; fallback DNS resolution is not separately bounded.
+  - <kbd>Esc</kbd> leaves the benchmark view and requests cancellation. The worker checks cancellation between mirrors; an active request may continue until it finishes or times out.
+  - Can benchmark the selected provider or all detected providers.
 - **Backup & Restore Management:**
   - Separate timestamped backups per mirrorlist file.
   - Interactive backup history browser with file size and active mirror counts.
-  - Validates backup integrity prior to atomic restoration.
+  - The Rust backup-validation helper checks for active server entries with supported URL prefixes; the interactive restore path does not currently call that helper automatically. Inspect a backup before restoring it. Restoration stages a copy beside the destination, creates a safety backup, and atomically replaces the target while preserving destination ownership and permissions.
 - **Bulk Ranking Workflow:**
   - Interactive multi-provider selection (<kbd>Space</kbd> / <kbd>a</kbd>).
-  - Summarizes affected targets and ranking backends before execution.
-  - Executes operations sequentially with independent failure isolation.
+  - Lists selectable providers and their backends.
+  - **Current limitation:** multiple generation commands can be queued, but the screen retains one pending plan. Rank one provider at a time for a complete validation and application workflow.
 - **Custom Provider Registration:**
   - Register custom repositories and mirrorlists stored in `~/.config/archman/custom_mirrors.conf`.
   - Validates paths, unique identifiers, and backend configurations.
@@ -194,6 +243,8 @@ Confirmation controls are strictly separated for safety and flexibility:
 ---
 
 ## ⌨ Keyboard Shortcuts
+
+These are dashboard bindings; feature screens and active runners handle keys according to their displayed hints. In particular, `q` usually returns from a feature screen and quits at the dashboard.
 
 | Key | Action |
 |:---|:---|
@@ -204,30 +255,30 @@ Confirmation controls are strictly separated for safety and flexibility:
 | <kbd>g</kbd> / <kbd>G</kbd> | First / last action |
 | <kbd>Enter</kbd> | Run or open the selected action |
 | <kbd>Esc</kbd> | Go back · clear search filter |
-| <kbd>q</kbd> | Quit application |
+| <kbd>q</kbd> | Quit from the dashboard; return from most feature screens |
 | <kbd>?</kbd> | Shortcut cheatsheet overlay |
 | <kbd>Ctrl</kbd>+<kbd>c</kbd> | Quit / interrupt running command |
 
 > [!NOTE]
 > **Accessibility First**
-> Every category pairs a color with a number; selection uses a cursor glyph plus bold-italic text (never color alone); statuses pair icons (`✔ ⚠ ✘`) with color; secondary text uses high-contrast grays; and `NO_COLOR` strips all styling while maintaining complete legibility.
+> Categories have numbers, selection has a cursor glyph and emphasis, and statuses pair icons (`✔ ⚠ ✘`) with text. Setting `NO_COLOR=1` disables colors supplied by the shared theme helpers while preserving emphasis. Some screens still specify colors directly, so complete monochrome rendering is not yet guaranteed.
 
 ---
 
 ## 🖥 Embedded Command Runner
 
-Commands never take over or corrupt your terminal. They run on a dedicated pseudo-terminal (PTY) **inside the action pane**:
+Queued interactive commands run on a dedicated pseudo-terminal (PTY) **inside the action pane**:
 
 - **Live Output Streaming:** Progress bars, downloads, and package builds render cleanly in real time
 - **Interactive Forwarding:** `sudo` password prompts and pacman `[Y/n]` confirmations work directly in-pane
 - **Color-Coded Status Borders:** Border highlights in **cyan** while running, **green** on success, and **red** on failure
 - **Clean Signal Handling:** <kbd>Ctrl</kbd>+<kbd>c</kbd> sends terminal interrupt; forced cancellation reaps child processes without PID recycling risks
 - **Scrollback History:** Navigate output logs smoothly with <kbd>PgUp</kbd> and <kbd>PgDn</kbd>
-- **Background Execution:** Launching commands from sub-screens returns you to the dashboard while jobs finish
+- **Screen State:** The embedded runner preserves the originating screen so completion callbacks can continue multi-step workflows. Close a finished runner with any key to deliver its result.
 
 > [!IMPORTANT]
 > **Note on Interactive Cancellation**
-> While package operations and AUR helpers respond immediately to `<kbd>Ctrl</kbd>+<kbd>c</kbd>`, `reflector` currently does not cleanly exit on terminal interrupt within the embedded runner and should be allowed to finish or terminated externally.
+> <kbd>Ctrl</kbd>+<kbd>c</kbd> sends a terminal interrupt to a running command; its response depends on the program. `reflector` may not exit cleanly on this interrupt in the embedded runner. When no runner or modal/overlay is handling input, the shortcut quits archman.
 
 ---
 
@@ -236,6 +287,9 @@ Commands never take over or corrupt your terminal. They run on a dedicated pseud
 | Dependency | Status | Purpose |
 |:---|:---:|:---|
 | `pacman` | **Required** | Core Arch Linux package manager |
+| `sudo` | **Required for privileged actions** | Runs package and system maintenance commands |
+| `curl` | *Optional at runtime* | HTTP mirror benchmarking and downloaded repository installers |
+| `pciutils` | *Optional* | GPU identification through `lspci` |
 | Rust Toolchain | **Build Only** | [rustup](https://rustup.rs) or `sudo pacman -S rust` |
 | `yay` / `paru` | *Optional* | AUR helper integration |
 | `brew` | *Optional* | Homebrew package manager support |
@@ -247,7 +301,7 @@ Commands never take over or corrupt your terminal. They run on a dedicated pseud
 
 ## ⚙ Configuration
 
-Configuration files are stored in `~/.config/archman/` (auto-generated on first launch):
+Configuration uses `$HOME/.config/archman/`. The settings file is created on first launch; other files are created when their features are used. `XDG_CONFIG_HOME` is not currently consulted:
 
 | File | Purpose |
 |:---|:---|
@@ -255,6 +309,45 @@ Configuration files are stored in `~/.config/archman/` (auto-generated on first 
 | `favorites.txt` | Your starred / favorite packages list |
 | `custom_mirrors.conf` | User-defined custom mirror providers and repositories |
 | `archman.log` | Historical activity and execution log |
+
+### Settings and Defaults
+
+`settings.conf` uses unquoted `KEY=value` lines. Blank lines and lines starting with `#` are ignored. Edit it while archman is closed, or use Settings in the TUI.
+
+```ini
+AUR_HELPER=yay
+DRY_RUN=false
+CONFIRM_ACTIONS=true
+NATIVE_CONFIRM=true
+LOG_ENABLED=true
+PACCACHE_KEEP=3
+```
+
+`AUR_HELPER` selects `yay` or `paru`; if the configured helper is unavailable, resolution tries `yay`, then `paru`. Boolean settings recognize the exact value `true`. `PACCACHE_KEEP` is the number of recent versions retained by `paccache`.
+
+`DRY_RUN=true` blocks queued interactive commands and shows supported transaction previews. Read-only queries may still run, and settings, favorites, custom-provider edits, exports, and logging can still write user files; dry-run mode is not a filesystem sandbox. Keep `CONFIRM_ACTIONS=true` for TUI confirmations and `NATIVE_CONFIRM=true` for package-manager prompts.
+
+### Favorites and Custom Providers
+
+`favorites.txt` contains one package name per line. For example:
+
+```text
+firefox
+ripgrep
+```
+
+A custom provider record in `custom_mirrors.conf` looks like:
+
+```ini
+[my-arch-mirrors]
+name = My Arch mirrors
+mirrorlist = /etc/pacman.d/my-arch-mirrors
+backend = rate-mirrors
+backend_args = arch
+repos = core,extra
+```
+
+The identifier accepts letters, digits, hyphens, and underscores. Use an absolute mirrorlist path. `backend_args` is the provider subcommand for `rate-mirrors` or the country filter for `reflector`; it is not an arbitrary shell command. Custom registration describes an existing mirrorlist and does not enable repositories in `pacman.conf`. Native backends that cannot produce a separate candidate are refused.
 
 ---
 
@@ -282,7 +375,7 @@ pacman-utils/
 ├── install.sh            # builds (release), then asks to install to /usr/local/bin
 ├── img/
 │   ├── archman-logo.svg  # official logo
-│   └── snapshot.png      # dashboard screenshot
+│   └── snapshot.png      # historical v2.2.1 dashboard screenshot
 ├── LICENSE               # GPL-2.0
 ├── .github/
 │   └── workflows/
@@ -297,6 +390,15 @@ pacman-utils/
     ├── settings.rs       # ~/.config/archman — settings, favorites, activity log
     ├── sys.rs            # pacman / AUR / reflector wrappers, capability detection, background jobs
     ├── fuzzy.rs          # subsequence fuzzy matcher
+    ├── mirrors/
+    │   ├── mod.rs           # mirror module exports
+    │   ├── model.rs         # providers, targets, capabilities, results
+    │   ├── registry.rs      # built-in provider definitions
+    │   ├── discovery.rs     # pacman configuration and mirrorlist parsing
+    │   ├── ranking.rs       # candidate generation and atomic replacement
+    │   ├── backup.rs        # backup history, validation, restore, deletion
+    │   ├── benchmark.rs     # sequential HTTP/TCP benchmarks
+    │   └── custom.rs        # custom-provider configuration
     └── screens/
         ├── mod.rs           # module registry + shared helpers
         ├── registry.rs      # declarative category → action table (the whole UI surface)
@@ -308,8 +410,9 @@ pacman-utils/
         ├── remove.rs        # remove packages (-R / -Rs / -Rns)
         ├── packages.rs      # browse, files, owner query, info, history, txn log, reinstall, orphans
         ├── update.rs        # update check, database refresh, full upgrades
-        ├── lockfile.rs      # inspect / safely remove pacman's db.lck
-        ├── mirrors.rs       # reflector mirror ranking, backup / restore
+        ├── lockfile.rs      # inspect / manually remove pacman's db.lck
+        ├── mirrors.rs       # provider management, ranking, benchmarking, backup / restore
+        ├── repos.rs         # third-party repository management menus
         ├── info.rs          # system dashboard
         ├── settingsscr.rs   # settings editor + dependency check
         ├── favorites.rs     # favorite packages
@@ -330,7 +433,18 @@ Contributions are welcome! To contribute:
 4. Push to the branch (`git push origin feature/amazing-feature`)
 5. Open a Pull Request
 
-Run `cargo test` before submitting — the test suite validates settings, fuzzy matching, preflight validation, transactions, the PTY layer, and the runner pane. Full guidelines and conventions are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Run the checks enforced by CI before submitting:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all
+cargo build --release --locked
+bash -n install.sh
+python3 -m unittest discover -s scripts/tests -v
+```
+
+Tests cover settings, matching, transactions, command execution, PTYs, mirror handling, and rendering. Full guidelines are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
