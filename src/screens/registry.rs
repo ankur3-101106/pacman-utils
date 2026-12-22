@@ -50,42 +50,6 @@ fn no_confirm(_: &App) -> Option<String> {
     None
 }
 
-fn confirm_upgrade_pacman(app: &App) -> Option<String> {
-    app.settings()
-        .is_true("CONFIRM_ACTIONS")
-        .then(|| "Perform full system upgrade?".to_string())
-}
-
-fn confirm_upgrade_aur(app: &App) -> Option<String> {
-    app.settings()
-        .is_true("CONFIRM_ACTIONS")
-        .then(|| "Perform full upgrade (official + AUR) via your AUR helper?".to_string())
-}
-
-fn confirm_sc(app: &App) -> Option<String> {
-    app.settings()
-        .is_true("CONFIRM_ACTIONS")
-        .then(|| "Remove all cached packages that are not currently installed?".into())
-}
-
-fn confirm_scc(app: &App) -> Option<String> {
-    app.settings().is_true("CONFIRM_ACTIONS").then(|| {
-        "This will remove ALL cached packages! \
-         Are you absolutely sure? This cannot be undone."
-            .into()
-    })
-}
-
-fn confirm_paccache(app: &App) -> Option<String> {
-    if !app.settings().is_true("CONFIRM_ACTIONS") {
-        return None;
-    }
-    let keep = app.settings().get("PACCACHE_KEEP");
-    Some(format!(
-        "Remove all but the last {keep} versions of each package?"
-    ))
-}
-
 fn confirm_install_brew(app: &App) -> Option<String> {
     app.settings()
         .is_true("CONFIRM_ACTIONS")
@@ -100,75 +64,64 @@ fn confirm_uninstall_brew(app: &App) -> Option<String> {
 
 // ── Run builders ────────────────────────────────────────────────────
 
+fn preview_transaction(app: &mut App, tx: crate::tx::TransactionSpec) {
+    let screen = super::preview::PreviewScreen::from_app(tx, app);
+    app.push(Box::new(screen));
+}
+
 fn build_db_sy(app: &mut App) {
-    let cmd_args = crate::sys::sudo_pacman_args(app.settings(), &["-Sy"]);
-    app.queue_ext(ExtCmd::new("run-db-sy", "sudo", &cmd_args).note("Refreshing package databases"));
+    preview_transaction(
+        app,
+        crate::tx::TransactionSpec::refresh_db(app.settings(), false),
+    );
 }
 
 fn build_db_syy(app: &mut App) {
-    let cmd_args = crate::sys::sudo_pacman_args(app.settings(), &["-Syy"]);
-    app.queue_ext(
-        ExtCmd::new("run-db-syy", "sudo", &cmd_args).note("Force refreshing package databases"),
+    preview_transaction(
+        app,
+        crate::tx::TransactionSpec::refresh_db(app.settings(), true),
     );
 }
 
 fn build_upgrade_pacman(app: &mut App) {
-    let cmd_args = crate::sys::sudo_pacman_args(app.settings(), &["-Syu"]);
-    app.queue_ext(ExtCmd::new("run-upgrade", "sudo", &cmd_args).note("Full system upgrade"));
+    preview_transaction(
+        app,
+        crate::tx::TransactionSpec::upgrade_pacman(app.settings()),
+    );
 }
 
 fn build_upgrade_aur(app: &mut App) {
-    match crate::sys::get_aur_helper(app.settings()) {
-        Some(helper) => {
-            let cmd_args = crate::sys::aur_args(app.settings(), &["-Syu"]);
-            app.queue_ext(
-                ExtCmd::new("run-upgrade-aur", &helper, &cmd_args)
-                    .note(format!("Full upgrade via {helper}")),
-            );
-        }
-        None => {
-            app.toast(
-                "No AUR helper found. Install yay or paru (Settings ▸ Dependency Check).",
-                crate::widgets::Sev::Error,
-            );
-            app.log("UPDATE: skipped AUR upgrade — no helper");
-        }
+    if let Some(helper) = app.aur_helper() {
+        preview_transaction(
+            app,
+            crate::tx::TransactionSpec::upgrade_aur(app.settings(), &helper),
+        );
+    } else {
+        app.toast(
+            "No AUR helper found. Install yay or paru (Settings ▸ Dependency Check).",
+            crate::widgets::Sev::Error,
+        );
     }
 }
 
 fn build_cache_keep(app: &mut App) {
-    if !app.caps().paccache {
-        app.toast(
-            "paccache not found — install pacman-contrib (Information ▸ Dependency Check).",
-            crate::widgets::Sev::Warn,
-        );
-        app.log("CACHE: skipped — paccache missing");
-        return;
-    }
-    let keep = app.settings().get("PACCACHE_KEEP").to_string();
-    app.log(&format!("CACHE: Keeping last {keep} versions"));
-    app.queue_ext(
-        ExtCmd::new(
-            "run-cache-keep",
-            "sudo",
-            &super::args(&["paccache", &format!("-rk{keep}")]),
-        )
-        .note(format!("Keep last {keep} package versions")),
+    preview_transaction(
+        app,
+        crate::tx::TransactionSpec::retain_cache(app.settings()),
     );
 }
 
 fn build_cache_sc(app: &mut App) {
-    let cmd_args = crate::sys::sudo_pacman_args(app.settings(), &["-Sc"]);
-    app.queue_ext(
-        ExtCmd::new("run-cache-sc", "sudo", &cmd_args)
-            .note("Remove cached packages for uninstalled software"),
+    preview_transaction(
+        app,
+        crate::tx::TransactionSpec::clean_cache(app.settings(), false),
     );
 }
 
 fn build_cache_scc(app: &mut App) {
-    let cmd_args = crate::sys::sudo_pacman_args(app.settings(), &["-Scc"]);
-    app.queue_ext(
-        ExtCmd::new("run-cache-scc", "sudo", &cmd_args).note("Remove ALL cached packages"),
+    preview_transaction(
+        app,
+        crate::tx::TransactionSpec::clean_cache(app.settings(), true),
     );
 }
 
@@ -176,10 +129,17 @@ pub fn install_brew(app: &mut App) {
     app.log("EXTRAS: Installing Homebrew");
     let script = r#"set -e
 echo "==> [1/3] Ensuring required base build dependencies are installed..."
-sudo pacman -S --needed --noconfirm base-devel procps-ng curl git file
+sudo pacman -S --needed "$@" base-devel procps-ng curl git file
 
 echo "==> [2/3] Installing Homebrew..."
-NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+installer="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+[[ -n "$installer" ]]
+if (( $# > 0 )); then
+    export NONINTERACTIVE=1
+else
+    unset NONINTERACTIVE
+fi
+/bin/bash -c "$installer"
 
 echo "==> [3/3] Setting up shell environment and PATH integration..."
 BREW_BIN=""
@@ -190,37 +150,45 @@ elif [ -x "$HOME/.linuxbrew/bin/brew" ]; then
 fi
 
 if [ -n "$BREW_BIN" ]; then
-    SHELLENV_CMD="eval \"\$($BREW_BIN shellenv)\""
+    printf -v BREW_QUOTED '%q' "$BREW_BIN"
+    SHELLENV_CMD="eval \"\$($BREW_QUOTED shellenv)\""
 
     if [ -f "$HOME/.bashrc" ] && ! grep -Fq "brew shellenv" "$HOME/.bashrc"; then
-        printf '\n# Homebrew\n%s\n' "$SHELLENV_CMD" >> "$HOME/.bashrc"
+        printf '\n# >>> archman Homebrew >>>\n%s\n# <<< archman Homebrew <<<\n' "$SHELLENV_CMD" >> "$HOME/.bashrc"
         echo "    Added Homebrew shellenv to ~/.bashrc"
     fi
 
     if [ -f "$HOME/.zshrc" ] && ! grep -Fq "brew shellenv" "$HOME/.zshrc"; then
-        printf '\n# Homebrew\n%s\n' "$SHELLENV_CMD" >> "$HOME/.zshrc"
+        printf '\n# >>> archman Homebrew >>>\n%s\n# <<< archman Homebrew <<<\n' "$SHELLENV_CMD" >> "$HOME/.zshrc"
         echo "    Added Homebrew shellenv to ~/.zshrc"
     fi
 
-    if [ ! -e "/usr/local/bin/brew" ]; then
-        sudo ln -sf "$BREW_BIN" /usr/local/bin/brew 2>/dev/null || true
+    if [ ! -e "/usr/local/bin/brew" ] && [ ! -L "/usr/local/bin/brew" ]; then
+        sudo ln -s "$BREW_BIN" /usr/local/bin/brew
     fi
 
     echo "==> Verifying Homebrew installation..."
-    eval "$($BREW_BIN shellenv)"
-    brew --version
+    eval "$("$BREW_BIN" shellenv)"
+    "$BREW_BIN" --version
+else
+    echo "ERROR: Homebrew installer completed but brew was not found." >&2
+    exit 1
 fi
 
 echo "==> Homebrew installation finished successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new("run-install-brew", "bash", &super::args(&["-c", script]))
-            .note("Install Homebrew (brew)")
-            .result(
-                "Homebrew installed successfully!",
-                "Homebrew installation failed.",
-                "EXTRAS: Homebrew installed",
-            ),
+        ExtCmd::new(
+            "run-install-brew",
+            "bash",
+            &super::native_script_args(app.settings(), script),
+        )
+        .note("Install Homebrew (brew)")
+        .result(
+            "Homebrew installed successfully!",
+            "Homebrew installation failed.",
+            "EXTRAS: Homebrew installed",
+        ),
     );
 }
 
@@ -232,26 +200,50 @@ pub fn uninstall_brew(app: &mut App) {
     app.log("EXTRAS: Uninstalling Homebrew");
     let script = r#"set -e
 echo "==> [1/3] Running official Homebrew uninstaller..."
-NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh)" -- --force 2>/dev/null || true
+uninstaller="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh)"
+[[ -n "$uninstaller" ]]
+if (( $# > 0 )); then
+    NONINTERACTIVE=1 /bin/bash -c "$uninstaller" -- --force
+else
+    unset NONINTERACTIVE
+    /bin/bash -c "$uninstaller"
+fi
 
-echo "==> [2/3] Cleaning up shell configuration and symlinks..."
-sed -i '/# Homebrew/d' "$HOME/.bashrc" "$HOME/.zshrc" 2>/dev/null || true
-sed -i '/brew shellenv/d' "$HOME/.bashrc" "$HOME/.zshrc" 2>/dev/null || true
-sudo rm -f /usr/local/bin/brew 2>/dev/null || true
+# A cancelled or incomplete uninstall must not remove configuration or report success.
+if [[ -x /home/linuxbrew/.linuxbrew/bin/brew || -x "$HOME/.linuxbrew/bin/brew" ]]; then
+    echo "ERROR: Homebrew is still installed; cleanup skipped." >&2
+    exit 1
+fi
 
-echo "==> [3/3] Removing Linuxbrew directories..."
-sudo rm -rf /home/linuxbrew/.linuxbrew "$HOME/.linuxbrew" 2>/dev/null || true
+echo "==> [2/3] Cleaning up archman shell configuration and matching symlinks..."
+for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    if [[ -f "$rc" ]]; then
+        sed -i '/^# >>> archman Homebrew >>>$/,/^# <<< archman Homebrew <<<$/d' "$rc"
+    fi
+done
+if [[ -L /usr/local/bin/brew ]]; then
+    brew_link="$(readlink /usr/local/bin/brew)"
+    if [[ "$brew_link" == /home/linuxbrew/.linuxbrew/bin/brew || "$brew_link" == "$HOME/.linuxbrew/bin/brew" ]]; then
+        sudo rm -- /usr/local/bin/brew
+    fi
+fi
+
+echo "==> [3/3] Directory cleanup handled by the official Homebrew uninstaller."
 
 echo "==> Homebrew uninstalled successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new("run-uninstall-brew", "bash", &super::args(&["-c", script]))
-            .note("Uninstall Homebrew (brew)")
-            .result(
-                "Homebrew uninstalled successfully!",
-                "Homebrew uninstallation failed.",
-                "EXTRAS: Homebrew uninstalled",
-            ),
+        ExtCmd::new(
+            "run-uninstall-brew",
+            "bash",
+            &super::native_script_args(app.settings(), script),
+        )
+        .note("Uninstall Homebrew (brew)")
+        .result(
+            "Homebrew uninstalled successfully!",
+            "Homebrew uninstallation failed.",
+            "EXTRAS: Homebrew uninstalled",
+        ),
     );
 }
 
@@ -585,7 +577,7 @@ pub static SYSTEM: [ActionDef; 5] = [
         "pacman -Syu — every official package brought up to date.",
         run = run_spec!(
             "run-upgrade",
-            confirm_upgrade_pacman,
+            no_confirm,
             false,
             build_upgrade_pacman,
             "System upgrade complete!",
@@ -598,7 +590,7 @@ pub static SYSTEM: [ActionDef; 5] = [
         "Upgrade official repos and AUR packages in one go.",
         run = run_spec!(
             "run-upgrade-aur",
-            confirm_upgrade_aur,
+            no_confirm,
             false,
             build_upgrade_aur,
             "Full upgrade complete!",
@@ -614,7 +606,7 @@ pub static MAINTENANCE: [ActionDef; 4] = [
         "Keep only the newest N versions of each package (paccache -rkN).",
         run = run_spec!(
             "run-cache-keep",
-            confirm_paccache,
+            no_confirm,
             false,
             build_cache_keep,
             "Cache cleaned!",
@@ -627,7 +619,7 @@ pub static MAINTENANCE: [ActionDef; 4] = [
         "Drop cached packages that are no longer installed.",
         run = run_spec!(
             "run-cache-sc",
-            confirm_sc,
+            no_confirm,
             false,
             build_cache_sc,
             "Cache cleaned!",
@@ -640,7 +632,7 @@ pub static MAINTENANCE: [ActionDef; 4] = [
         "Delete every cached package archive. Frees the most space.",
         run = run_spec!(
             "run-cache-scc",
-            confirm_scc,
+            no_confirm,
             true,
             build_cache_scc,
             "Cache wiped!",
@@ -758,6 +750,60 @@ pub static CATEGORIES: [CatDef; 7] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_mutations_use_previews_and_respect_dry_run() {
+        let actions = SYSTEM[1..4].iter().chain(MAINTENANCE[..3].iter());
+        for action in actions {
+            for confirm in ["true", "false"] {
+                let mut app = App::new();
+                app.set_preflight_env(crate::tx::PreflightEnv::mock());
+                app.settings_mut().set("DRY_RUN", "true");
+                app.settings_mut().set("CONFIRM_ACTIONS", confirm);
+                let Launch::Run(spec) = &action.launch else {
+                    panic!("expected action")
+                };
+                assert!((spec.confirm)(&app).is_none());
+                (spec.build)(&mut app);
+                assert_eq!(
+                    app.screen_count(),
+                    2,
+                    "{} must open a preview",
+                    action.label
+                );
+                assert_eq!(app.pending_len(), 0);
+                app.wait_for_idle();
+                app.on_key(crossterm::event::KeyEvent::from(
+                    crossterm::event::KeyCode::Enter,
+                ));
+                assert_eq!(app.pending_len(), 0, "{} executed in dry run", action.label);
+                assert!(!app.has_modal());
+                assert_eq!(app.screen_count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_actions_cannot_bypass_preflight() {
+        for action in SYSTEM[1..4].iter().chain(MAINTENANCE[..3].iter()) {
+            let mut app = App::new();
+            let mut env = crate::tx::PreflightEnv::mock();
+            env.lock_exists = true;
+            app.set_preflight_env(env);
+            app.settings_mut().set("DRY_RUN", "false");
+            app.settings_mut().set("CONFIRM_ACTIONS", "false");
+            let Launch::Run(spec) = &action.launch else {
+                panic!("expected action")
+            };
+            (spec.build)(&mut app);
+            app.wait_for_idle();
+            app.on_key(crossterm::event::KeyEvent::from(
+                crossterm::event::KeyCode::Enter,
+            ));
+            assert_eq!(app.pending_len(), 0);
+            assert_eq!(app.screen_count(), 2, "blocked preview must remain open");
+        }
+    }
 
     #[test]
     fn test_mirrors_actions_include_repos() {

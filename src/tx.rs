@@ -347,6 +347,28 @@ impl TransactionSpec {
         }
     }
 
+    /// Retain the configured number of package versions with paccache.
+    pub fn retain_cache(settings: &Settings) -> Self {
+        let keep = settings.get("PACCACHE_KEEP");
+        Self {
+            operation: OperationKind::CleanCache,
+            manager: PackageManager::Pacman,
+            command: CommandSpec::interactive(
+                "run-cache-keep",
+                "sudo",
+                &["paccache", &format!("-rk{keep}")],
+            )
+            .note(format!("Keep last {keep} package versions")),
+            targets: Vec::new(),
+            requires_root: true,
+            requires_network: false,
+            preview_cmd: None,
+            preview_note: Some(format!(
+                "Remove cached package versions, keeping the newest {keep}."
+            )),
+        }
+    }
+
     /// Generate a non-destructive preview using the centralized CommandEngine.
     pub fn generate_preview(&self, engine: &CommandEngine) -> PreviewResult {
         if let Some(spec) = &self.preview_cmd {

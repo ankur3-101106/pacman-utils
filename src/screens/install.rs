@@ -536,6 +536,7 @@ mod tests {
         screen.handle_key(&mut app, enter);
 
         // PreviewScreen is pushed onto stack; press enter to proceed
+        app.wait_for_idle();
         app.on_key(enter);
 
         // Invariant: CONFIRM_ACTIONS=false skips modal
@@ -561,6 +562,7 @@ mod tests {
         screen.handle_key(&mut app, enter);
 
         // PreviewScreen is pushed onto stack; press enter to proceed
+        app.wait_for_idle();
         app.on_key(enter);
 
         assert!(!app.has_modal());
@@ -581,6 +583,7 @@ mod tests {
         screen.handle_key(&mut app, enter);
 
         // PreviewScreen is pushed onto stack; press enter to proceed to confirmation
+        app.wait_for_idle();
         app.on_key(enter);
 
         // Modal should be shown
@@ -608,6 +611,7 @@ mod tests {
         screen.handle_key(&mut app, enter);
 
         // PreviewScreen is pushed onto stack; press enter to proceed to confirmation
+        app.wait_for_idle();
         app.on_key(enter);
 
         // Modal should be shown
@@ -631,6 +635,7 @@ mod tests {
         let mut screen = make_test_screen("ripgrep");
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         screen.handle_key(&mut app, enter);
+        app.wait_for_idle();
         app.on_key(enter);
 
         assert!(app.has_modal());
@@ -652,6 +657,7 @@ mod tests {
         screen.handle_key(&mut app, enter);
 
         // PreviewScreen is pushed; press Enter
+        app.wait_for_idle();
         app.on_key(enter);
 
         // DRY_RUN pops without queueing any command

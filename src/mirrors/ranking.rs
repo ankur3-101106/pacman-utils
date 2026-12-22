@@ -2,11 +2,15 @@
 // mirrors/ranking.rs — Ranking Engine & Backend Adapters
 // ──────────────────────────────────────────────────────────────────────
 
+use std::ffi::{CString, OsString};
 use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::backup::{create_backup_fs, generate_backup_path};
+use super::backup::generate_backup_path;
 use super::discovery::parse_mirrorlist_content;
 use super::model::{MirrorEntry, MirrorProvider, ProviderId, RankingBackend};
 use crate::cmd::CommandSpec;
@@ -89,13 +93,80 @@ pub fn validate_candidate_file(candidate_path: &Path) -> Result<Vec<MirrorEntry>
     validate_candidate_output(&content)
 }
 
-/// Generate a secure temporary path for candidate ranking results.
-pub fn candidate_temp_path(provider_id: &ProviderId) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    std::env::temp_dir().join(format!("archman_rank_{}_{nanos}.tmp", provider_id.as_str()))
+/// Owns a private workspace until the last plan clone is released.
+#[derive(Debug)]
+pub(crate) struct CandidateWorkspace(PathBuf);
+
+impl Drop for CandidateWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn candidate_temp_path() -> Result<(PathBuf, Arc<CandidateWorkspace>), String> {
+    let template = std::env::temp_dir().join("archman-rank.XXXXXX");
+    let template = CString::new(template.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let mut bytes = template.into_bytes_with_nul();
+    // mkdtemp creates the unpredictable directory atomically with mode 0700.
+    if unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) }.is_null() {
+        return Err(format!(
+            "Cannot create ranking workspace: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    bytes.pop();
+    let workspace = Arc::new(CandidateWorkspace(PathBuf::from(OsString::from_vec(bytes))));
+    let path = workspace.0.join("candidate");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("Cannot create candidate: {e}"))?;
+    Ok((path, workspace))
+}
+
+// Both execution paths use the same atomic replacement protocol. The stage is
+// on the destination filesystem; its ownership and mode come from the target.
+// No destination write occurs until staging and the safety backup succeed.
+const APPLY_SCRIPT: &str = r#"set -eu
+target=$1
+backup=$2
+candidate=$3
+stage=$(mktemp "${target}.archman.XXXXXX")
+trap 'rm -f -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+cat -- "$candidate" > "$stage"
+if [ -e "$target" ]; then
+    chown --reference="$target" -- "$stage"
+    chmod --reference="$target" -- "$stage"
+    (set -C; : > "$backup")
+    cp -p -- "$target" "$backup"
+else
+    chmod 644 -- "$stage"
+fi
+mv -fT -- "$stage" "$target"
+if [ "$4" = 1 ]; then
+    rm -f -- "$candidate"
+fi
+"#;
+
+pub(crate) fn atomic_replace_args(
+    target: &Path,
+    backup: &Path,
+    source: &Path,
+    remove_source: bool,
+) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        APPLY_SCRIPT.to_string(),
+        "replace-mirrorlist".to_string(),
+        target.to_string_lossy().into_owned(),
+        backup.to_string_lossy().into_owned(),
+        source.to_string_lossy().into_owned(),
+        if remove_source { "1" } else { "0" }.to_string(),
+    ]
 }
 
 /// An executable ranking plan containing candidate destination and validation parameters.
@@ -107,28 +178,19 @@ pub struct RankingPlan {
     pub candidate_temp_file: PathBuf,
     pub backup_path: PathBuf,
     pub generate_cmd: CommandSpec,
+    pub(crate) _workspace: Option<Arc<CandidateWorkspace>>,
 }
 
 impl RankingPlan {
     /// Build command to safely apply candidate file after validation and backup.
     pub fn build_apply_command(&self) -> CommandSpec {
         let target_str = self.target_mirrorlist.to_string_lossy().into_owned();
-        let backup_str = self.backup_path.to_string_lossy().into_owned();
-        let cand_str = self.candidate_temp_file.to_string_lossy().into_owned();
-
-        // 1. Back up current mirrorlist
-        // 2. Atomically copy candidate file to target
-        // 3. Remove candidate file
-        let script = "cp -p \"$1\" \"$2\" && cp -p \"$3\" \"$1\" && rm -f \"$3\"";
-        let args = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            script.to_string(),
-            "apply-rank".to_string(),
-            target_str.clone(),
-            backup_str,
-            cand_str,
-        ];
+        let args = atomic_replace_args(
+            &self.target_mirrorlist,
+            &self.backup_path,
+            &self.candidate_temp_file,
+            true,
+        );
 
         CommandSpec::new("mirrors-apply-rank", "sudo", &args)
             .note(format!("Apply ranked mirrors to {target_str}"))
@@ -143,34 +205,16 @@ impl RankingPlan {
     pub fn apply_candidate_fs(&self) -> Result<usize, String> {
         let mirrors = validate_candidate_file(&self.candidate_temp_file)?;
 
-        if self.target_mirrorlist.exists() {
-            let _ = create_backup_fs(&self.target_mirrorlist);
-        }
-
-        // Atomic replacement
-        let parent = self
-            .target_mirrorlist
-            .parent()
-            .unwrap_or_else(|| Path::new("."));
-        let staged = parent.join(format!(
-            ".staged_rank_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-
-        fs::copy(&self.candidate_temp_file, &staged)
-            .map_err(|e| format!("Failed to stage candidate: {e}"))?;
-
-        if let Err(e) = fs::rename(&staged, &self.target_mirrorlist) {
-            let _ = fs::remove_file(&staged);
+        let spec = self.build_apply_command();
+        let result = crate::cmd::CommandEngine::new()
+            .run_capture(&CommandSpec::capture_owned("sh", &spec.args[1..]))
+            .map_err(|e| e.to_string())?;
+        if !result.is_success() {
             return Err(format!(
-                "Failed to atomically update target mirrorlist: {e}"
+                "Failed to apply mirrorlist: {}",
+                result.stderr_trimmed()
             ));
         }
-
-        let _ = fs::remove_file(&self.candidate_temp_file);
         Ok(mirrors.len())
     }
 }
@@ -202,8 +246,31 @@ pub fn create_ranking_plan(
         ));
     }
 
-    let cand_temp = candidate_temp_path(&provider.id);
-    let backup_path = generate_backup_path(&target);
+    // Update a symlink's resolved destination rather than replacing the link.
+    let target = if target.exists() {
+        fs::canonicalize(&target).map_err(|e| format!("Cannot resolve mirrorlist target: {e}"))?
+    } else {
+        target
+    };
+
+    if matches!(
+        provider.backend,
+        RankingBackend::Unsupported | RankingBackend::Native { .. }
+    ) {
+        return Err(format!(
+            "Provider '{}' has no supported ranking backend that generates a preview candidate",
+            provider.name
+        ));
+    }
+    let (cand_temp, workspace) = candidate_temp_path()?;
+    let backup_path = generate_backup_path(&target).with_extension(format!(
+        "{}.{}",
+        super::backup::current_file_timestamp(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
 
     let generate_cmd = match &provider.backend {
         RankingBackend::Reflector {
@@ -306,20 +373,7 @@ pub fn create_ranking_plan(
             ))
         }
 
-        RankingBackend::Native { executable, args } => {
-            let mut cmd_args = args.clone();
-            // If manjaro pacman-mirrors
-            if executable.contains("pacman-mirrors") {
-                cmd_args = vec!["-f".to_string(), "5".to_string()];
-            }
-
-            CommandSpec::new("mirrors-rank-generate", executable, &cmd_args).note(format!(
-                "Rank mirrors for {} using native tool",
-                provider.name
-            ))
-        }
-
-        RankingBackend::Unsupported => {
+        RankingBackend::Unsupported | RankingBackend::Native { .. } => {
             return Err(format!(
                 "Provider '{}' does not have a supported ranking backend",
                 provider.name
@@ -334,6 +388,7 @@ pub fn create_ranking_plan(
         candidate_temp_file: cand_temp,
         backup_path,
         generate_cmd,
+        _workspace: Some(workspace),
     })
 }
 
@@ -341,6 +396,7 @@ pub fn create_ranking_plan(
 mod tests {
     use super::*;
     use crate::mirrors::model::{DetectionStatus, MirrorListTarget, ProviderCapabilities};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
     fn test_ranking_valid_output() {
@@ -504,6 +560,10 @@ Server = http://ftp.fau.de/archlinux/$repo/os/$arch
         let cand = dir.join("candidate.tmp");
 
         fs::write(&target, "Server = https://old.mirror.org\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let original_metadata = fs::metadata(&target).unwrap();
+        let original_inode = dir.join("original-inode");
+        fs::hard_link(&target, &original_inode).unwrap();
         fs::write(
             &cand,
             "Server = https://new1.mirror.org\nServer = https://new2.mirror.org\n",
@@ -517,6 +577,7 @@ Server = http://ftp.fau.de/archlinux/$repo/os/$arch
             candidate_temp_file: cand.clone(),
             backup_path: dir.join("mirrorlist.bak"),
             generate_cmd: CommandSpec::new("test", "echo", &[]),
+            _workspace: None,
         };
 
         let count = plan.apply_candidate_fs().unwrap();
@@ -527,6 +588,19 @@ Server = http://ftp.fau.de/archlinux/$repo/os/$arch
         assert!(new_content.contains("https://new1.mirror.org"));
         assert!(new_content.contains("https://new2.mirror.org"));
         assert!(!new_content.contains("https://old.mirror.org"));
+        let updated_metadata = fs::metadata(&target).unwrap();
+        assert_eq!(updated_metadata.mode() & 0o7777, 0o640);
+        assert_eq!(updated_metadata.uid(), original_metadata.uid());
+        assert_eq!(updated_metadata.gid(), original_metadata.gid());
+        assert_ne!(updated_metadata.ino(), original_metadata.ino());
+        assert_eq!(
+            fs::read_to_string(&original_inode).unwrap(),
+            "Server = https://old.mirror.org\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&plan.backup_path).unwrap(),
+            "Server = https://old.mirror.org\n"
+        );
 
         // Verify candidate file was removed
         assert!(!cand.exists());
@@ -536,5 +610,65 @@ Server = http://ftp.fau.de/archlinux/$repo/os/$arch
         assert!(!backups.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_workspace_is_private_and_lives_until_last_plan_clone() {
+        let (candidate, workspace) = candidate_temp_path().unwrap();
+        let dir = candidate.parent().unwrap().to_path_buf();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&candidate).unwrap().mode() & 0o777, 0o600);
+        let plan = RankingPlan {
+            provider_id: ProviderId::new("arch"),
+            provider_name: "Arch".into(),
+            target_mirrorlist: dir.join("mirrorlist"),
+            candidate_temp_file: candidate.clone(),
+            backup_path: dir.join("mirrorlist.bak"),
+            generate_cmd: CommandSpec::new("test", "echo", &[]),
+            _workspace: Some(workspace),
+        };
+        let retained = plan.clone();
+        drop(plan);
+        assert!(candidate.exists());
+        drop(retained);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn backup_failure_preserves_target_candidate_and_cleans_staging() {
+        let (candidate, workspace) = candidate_temp_path().unwrap();
+        let dir = candidate.parent().unwrap();
+        let target = dir.join("mirrorlist");
+        let backup = dir.join("mirrorlist.bak");
+        fs::write(&target, "Server = https://old.example.org\n").unwrap();
+        fs::write(&candidate, "Server = https://new.example.org\n").unwrap();
+        fs::write(&backup, "previous-backup").unwrap();
+        let inode = fs::metadata(&target).unwrap().ino();
+        let plan = RankingPlan {
+            provider_id: ProviderId::new("arch"),
+            provider_name: "Arch".into(),
+            target_mirrorlist: target.clone(),
+            candidate_temp_file: candidate.clone(),
+            backup_path: backup.clone(),
+            generate_cmd: CommandSpec::new("test", "echo", &[]),
+            _workspace: Some(workspace),
+        };
+        assert!(plan.apply_candidate_fs().is_err());
+        assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "Server = https://old.example.org\n"
+        );
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "previous-backup");
+        assert!(candidate.exists());
+        assert!(!fs::read_dir(candidate.parent().unwrap())
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".archman.")
+            }));
     }
 }

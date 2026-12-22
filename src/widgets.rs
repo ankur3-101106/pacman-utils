@@ -665,7 +665,7 @@ pub fn render_help_overlay(f: &mut Frame<'_>) {
     row("esc", "go back · clear search filter");
     row("q", "quit archman");
     row("?", "toggle this cheatsheet");
-    row("ctrl+c", "quit immediately");
+    row("ctrl+c", "quit; interrupt while a command is running");
     lines.push(Line::from(""));
     lines.push(Line::from(span("  press any key to close", dim())));
     f.render_widget(Paragraph::new(lines), inner);

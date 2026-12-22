@@ -24,10 +24,10 @@ use ratatui::{
 use crate::app::{App, ExtCmd, Screen};
 use crate::mirrors::{
     add_custom_provider, build_backup_command, build_delete_backup_command, build_restore_command,
-    create_backup, create_ranking_plan, current_timestamp, delete_backup, discover_providers,
-    list_backups, load_custom_providers, remove_custom_provider, spawn_benchmark_job,
-    validate_candidate_file, BackupEntry, BenchmarkProgress, BenchmarkResult, CustomProvider,
-    DetectionStatus, MirrorProvider, ProviderId, RankingBackend, RankingPlan,
+    create_ranking_plan, current_timestamp, delete_backup, discover_providers, list_backups,
+    load_custom_providers, remove_custom_provider, spawn_benchmark_job, validate_candidate_file,
+    BackupEntry, BenchmarkProgress, BenchmarkResult, CustomProvider, DetectionStatus,
+    MirrorProvider, ProviderId, RankingBackend, RankingPlan,
 };
 #[allow(unused_imports)]
 pub use crate::sys::{MIRRORLIST, MIRRORLIST_BACKUP};
@@ -36,7 +36,7 @@ use crate::widgets::{
     selected_style, span, styled, success, warning, Sev,
 };
 
-use super::{args, viewer::ViewerScreen};
+use super::viewer::ViewerScreen;
 
 /// Display mode discriminant for the mirror manager screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -437,29 +437,9 @@ impl MirrorsScreen {
         app.queue_ext(cmd);
     }
 
-    /// Create manual backup for the selected provider in live time if possible,
-    /// falling back to external command runner if elevated privileges are needed.
+    /// Backups use the embedded runner so sudo prompts never block the UI.
     pub fn backup_selected_live(&mut self, app: &mut App) {
-        let Some(p) = self.selected_provider() else {
-            return;
-        };
-        let Some(target) = p.primary_mirrorlist() else {
-            app.toast("No mirrorlist file resolved for provider", Sev::Warn);
-            return;
-        };
-
-        match create_backup(target) {
-            Ok(entry) => {
-                let fname = entry.filename();
-                self.backups.insert(0, entry);
-                self.selected_backup_idx = 0;
-                app.toast(format!("Backup '{fname}' created."), Sev::Success);
-                app.log(&format!("MIRRORS: Created backup {fname} in live time"));
-            }
-            Err(_) => {
-                self.backup_selected(app);
-            }
-        }
+        self.backup_selected(app);
     }
 
     /// Open backup history restoration selector.
@@ -1131,6 +1111,17 @@ impl Screen for MirrorsScreen {
         };
 
         if !yes {
+            if matches!(await_kind, AwaitKind::ApplyRanking) {
+                self.pending_plan = None;
+            }
+            return;
+        }
+
+        if app.settings().is_true("DRY_RUN") {
+            if matches!(await_kind, AwaitKind::ApplyRanking) {
+                self.pending_plan = None;
+            }
+            app.toast("DRY_RUN: no mirror changes applied.", Sev::Info);
             return;
         }
 
@@ -1139,7 +1130,7 @@ impl Screen for MirrorsScreen {
                 self.execute_install_reflector(app);
             }
             AwaitKind::ApplyRanking => {
-                if let Some(plan) = self.pending_plan.take() {
+                if let Some(plan) = self.pending_plan.as_ref() {
                     app.queue_ext(plan.build_apply_command());
                 }
             }
@@ -2117,7 +2108,7 @@ pacman-key --lsign-key FBA220DFC880C036
 pacman-key --recv-key 3056513887B78AEB --keyserver keyserver.ubuntu.com 2>/dev/null && pacman-key --lsign-key 3056513887B78AEB 2>/dev/null || true
 
 echo "==> [2/4] Installing chaotic-keyring and chaotic-mirrorlist..."
-pacman -U --noconfirm 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-keyring.pkg.tar.zst' 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-mirrorlist.pkg.tar.zst'
+pacman -U "$@" 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-keyring.pkg.tar.zst' 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-mirrorlist.pkg.tar.zst'
 
 echo "==> [3/4] Configuring /etc/pacman.conf..."
 if grep -q "^\s*\[chaotic-aur\]" /etc/pacman.conf; then
@@ -2129,15 +2120,15 @@ else
 fi
 
 echo "==> [4/4] Refreshing package databases..."
-pacman -Sy
+pacman -Sy "$@"
 echo "==> Chaotic-AUR repository enabled successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new(
-            "mirrors-chaotic-aur",
-            "sudo",
-            &args(&["bash", "-c", script]),
-        )
+        ExtCmd::new("mirrors-chaotic-aur", "sudo", &{
+            let mut command_args = vec!["bash".to_string()];
+            command_args.extend(super::native_script_args(app.settings(), script));
+            command_args
+        })
         .note("Enable Chaotic-AUR repository")
         .result(
             "Chaotic-AUR repository enabled!",
@@ -2157,24 +2148,28 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "==> [2/4] Downloading official CachyOS repository installer..."
-curl -sSL https://mirror.cachyos.org/cachyos-repo.tar.xz -o "$tmp/cachyos-repo.tar.xz"
+curl -fsSL https://mirror.cachyos.org/cachyos-repo.tar.xz -o "$tmp/cachyos-repo.tar.xz"
 tar -xf "$tmp/cachyos-repo.tar.xz" -C "$tmp"
 
 echo "==> [3/4] Running CachyOS repository setup and CPU instruction set detection..."
 (cd "$tmp/cachyos-repo" && ./cachyos-repo.sh --install)
 
 echo "==> [4/4] Refreshing package databases with CachyOS repositories..."
-pacman -Sy
+pacman -Sy "$@"
 echo "==> CachyOS repositories enabled successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new("mirrors-cachyos", "sudo", &args(&["bash", "-c", script]))
-            .note("Enable CachyOS repositories")
-            .result(
-                "CachyOS repositories enabled!",
-                "Failed to enable CachyOS repositories.",
-                "REPO: CachyOS repositories enabled",
-            ),
+        ExtCmd::new("mirrors-cachyos", "sudo", &{
+            let mut command_args = vec!["bash".to_string()];
+            command_args.extend(super::native_script_args(app.settings(), script));
+            command_args
+        })
+        .note("Enable CachyOS repositories")
+        .result(
+            "CachyOS repositories enabled!",
+            "Failed to enable CachyOS repositories.",
+            "REPO: CachyOS repositories enabled",
+        ),
     );
 }
 
@@ -2187,24 +2182,28 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "==> [2/3] Downloading official BlackArch bootstrap script (strap.sh)..."
-curl -sSL https://blackarch.org/strap.sh -o "$tmp/strap.sh"
+curl -fsSL https://blackarch.org/strap.sh -o "$tmp/strap.sh"
 chmod +x "$tmp/strap.sh"
 
 echo "==> [3/3] Running BlackArch repository setup..."
 (cd "$tmp" && ./strap.sh)
 
 echo "==> Refreshing package databases..."
-pacman -Sy
+pacman -Sy "$@"
 echo "==> BlackArch repository enabled successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new("mirrors-blackarch", "sudo", &args(&["bash", "-c", script]))
-            .note("Enable BlackArch repository")
-            .result(
-                "BlackArch repository enabled!",
-                "Failed to enable BlackArch repository.",
-                "REPO: BlackArch repository enabled",
-            ),
+        ExtCmd::new("mirrors-blackarch", "sudo", &{
+            let mut command_args = vec!["bash".to_string()];
+            command_args.extend(super::native_script_args(app.settings(), script));
+            command_args
+        })
+        .note("Enable BlackArch repository")
+        .result(
+            "BlackArch repository enabled!",
+            "Failed to enable BlackArch repository.",
+            "REPO: BlackArch repository enabled",
+        ),
     );
 }
 
@@ -2221,7 +2220,7 @@ if grep -q "^\s*\[chaotic-aur\]" /etc/pacman.conf; then
 fi
 
 echo "==> [2/4] Removing chaotic-keyring and chaotic-mirrorlist..."
-pacman -Rdd --noconfirm chaotic-keyring chaotic-mirrorlist 2>/dev/null || true
+pacman -Rdd "$@" chaotic-keyring chaotic-mirrorlist 2>/dev/null || true
 rm -f /etc/pacman.d/chaotic-mirrorlist
 rm -f /var/lib/pacman/sync/chaotic-aur.*
 
@@ -2229,15 +2228,15 @@ echo "==> [3/4] Removing Chaotic-AUR GPG keys from pacman keyring..."
 pacman-key --delete FBA220DFC880C036 3056513887B78AEB 2>/dev/null || true
 
 echo "==> [4/4] Refreshing package databases..."
-pacman -Sy
+pacman -Sy "$@"
 echo "==> Chaotic-AUR repository removed successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new(
-            "mirrors-chaotic-aur-remove",
-            "sudo",
-            &args(&["bash", "-c", script]),
-        )
+        ExtCmd::new("mirrors-chaotic-aur-remove", "sudo", &{
+            let mut command_args = vec!["bash".to_string()];
+            command_args.extend(super::native_script_args(app.settings(), script));
+            command_args
+        })
         .note("Remove Chaotic-AUR repository")
         .result(
             "Chaotic-AUR repository removed!",
@@ -2256,7 +2255,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "==> [2/4] Downloading official CachyOS repository uninstaller..."
-if curl -sSL https://mirror.cachyos.org/cachyos-repo.tar.xz -o "$tmp/cachyos-repo.tar.xz"; then
+if curl -fsSL https://mirror.cachyos.org/cachyos-repo.tar.xz -o "$tmp/cachyos-repo.tar.xz"; then
     tar -xf "$tmp/cachyos-repo.tar.xz" -C "$tmp"
     echo "==> Running CachyOS uninstaller..."
     (cd "$tmp/cachyos-repo" && ./cachyos-repo.sh --remove) || true
@@ -2268,20 +2267,20 @@ if grep -q "cachyos" /etc/pacman.conf; then
     sed -i '/^\s*\[cachyos.*\]/,/^\s*Include\s*=\s*\/etc\/pacman\.d\/cachyos.*mirrorlist/d' /etc/pacman.conf
     sed -i '/cachyos/d' /etc/pacman.conf
 fi
-pacman -Rdd --noconfirm cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist cachyos-v4-mirrorlist 2>/dev/null || true
+pacman -Rdd "$@" cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist cachyos-v4-mirrorlist 2>/dev/null || true
 rm -f /etc/pacman.d/cachyos-mirrorlist* /etc/pacman.d/cachyos-v*-mirrorlist*
 rm -f /var/lib/pacman/sync/cachyos*
 
 echo "==> [4/4] Refreshing package databases..."
-pacman -Sy
+pacman -Sy "$@"
 echo "==> CachyOS repositories removed successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new(
-            "mirrors-cachyos-remove",
-            "sudo",
-            &args(&["bash", "-c", script]),
-        )
+        ExtCmd::new("mirrors-cachyos-remove", "sudo", &{
+            let mut command_args = vec!["bash".to_string()];
+            command_args.extend(super::native_script_args(app.settings(), script));
+            command_args
+        })
         .note("Remove CachyOS repositories")
         .result(
             "CachyOS repositories removed!",
@@ -2304,20 +2303,20 @@ if grep -q "^\s*\[blackarch\]" /etc/pacman.conf; then
 fi
 
 echo "==> [2/3] Removing BlackArch keyring and mirrorlist..."
-pacman -Rdd --noconfirm blackarch-keyring blackarch-mirrorlist 2>/dev/null || true
+pacman -Rdd "$@" blackarch-keyring blackarch-mirrorlist 2>/dev/null || true
 rm -f /etc/pacman.d/blackarch-mirrorlist
 rm -f /var/lib/pacman/sync/blackarch.*
 
 echo "==> [3/3] Refreshing package databases..."
-pacman -Sy
+pacman -Sy "$@"
 echo "==> BlackArch repository removed successfully!"
 "#;
     app.queue_ext(
-        ExtCmd::new(
-            "mirrors-blackarch-remove",
-            "sudo",
-            &args(&["bash", "-c", script]),
-        )
+        ExtCmd::new("mirrors-blackarch-remove", "sudo", &{
+            let mut command_args = vec!["bash".to_string()];
+            command_args.extend(super::native_script_args(app.settings(), script));
+            command_args
+        })
         .note("Remove BlackArch repository")
         .result(
             "BlackArch repository removed!",
@@ -2519,11 +2518,117 @@ mod tests {
             candidate_temp_file: PathBuf::from("/nonexistent/candidate.tmp"),
             backup_path: PathBuf::from("/etc/pacman.d/mirrorlist.bak"),
             generate_cmd: ExtCmd::new("test", "echo", &[]),
+            _workspace: None,
         };
         screen.pending_plan = Some(plan);
 
         screen.on_ext_done(&mut app, "mirrors-rank-generate", true);
         assert!(screen.pending_plan.is_none()); // Cleaned up upon validation failure!
+    }
+
+    fn ranking_fixture(app: &App) -> (MirrorsScreen, RankingPlan) {
+        let mut screen = MirrorsScreen::new(app);
+        let mut provider = screen
+            .providers
+            .iter()
+            .find(|p| p.id.as_str() == "arch")
+            .unwrap()
+            .clone();
+        provider.backend = RankingBackend::Reflector {
+            country: None,
+            latest: 20,
+            sort: "rate".into(),
+        };
+        let mut plan = create_ranking_plan(
+            &provider,
+            Some(std::path::Path::new("/tmp/unused-mirrorlist")),
+            None,
+            None,
+        )
+        .unwrap();
+        let workspace = plan.candidate_temp_file.parent().unwrap();
+        plan.target_mirrorlist = workspace.join("mirrorlist");
+        plan.backup_path = workspace.join("mirrorlist.bak");
+        std::fs::write(
+            &plan.target_mirrorlist,
+            "Server = https://old.example.org\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &plan.candidate_temp_file,
+            "Server = https://new.example.org\n",
+        )
+        .unwrap();
+        provider.mirrorlists = vec![crate::mirrors::MirrorListTarget::new(
+            &plan.target_mirrorlist,
+        )];
+        screen.providers = vec![provider];
+        screen.selected_idx = 0;
+        (screen, plan)
+    }
+
+    #[test]
+    fn ranking_validates_confirms_and_retains_candidate_until_apply_completes() {
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "false");
+        app.settings_mut().set("CONFIRM_ACTIONS", "true");
+        let (mut screen, plan) = ranking_fixture(&app);
+        let candidate = plan.candidate_temp_file.clone();
+        let target = plan.target_mirrorlist.clone();
+        let workspace = candidate.parent().unwrap().to_path_buf();
+        screen.pending_plan = Some(plan);
+        screen.on_ext_done(&mut app, "mirrors-rank-generate", true);
+        assert!(app
+            .modal_prompt()
+            .unwrap()
+            .starts_with("Apply 1 ranked mirrors"));
+        assert!(matches!(screen.await_kind, Some(AwaitKind::ApplyRanking)));
+        screen.on_confirm(&mut app, true);
+        assert!(candidate.exists());
+        assert!(screen.pending_plan.is_some());
+        let command = app.pending_cmd().unwrap();
+        assert_eq!(command.tag, "mirrors-apply-rank");
+
+        // Exercise the exact runner script without sudo, against temporary files.
+        let result = crate::cmd::CommandEngine::new()
+            .run_capture(&crate::cmd::CommandSpec::capture_owned(
+                "sh",
+                &command.args[1..],
+            ))
+            .unwrap();
+        assert!(result.is_success(), "{}", result.stderr_trimmed());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "Server = https://new.example.org\n"
+        );
+        screen.on_ext_done(&mut app, "mirrors-apply-rank", true);
+        assert!(screen.pending_plan.is_none());
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn cancelled_ranking_cleans_candidate_workspace() {
+        let mut app = App::new();
+        let (mut screen, plan) = ranking_fixture(&app);
+        let workspace = plan.candidate_temp_file.parent().unwrap().to_path_buf();
+        screen.pending_plan = Some(plan);
+        screen.await_kind = Some(AwaitKind::ApplyRanking);
+        screen.on_confirm(&mut app, false);
+        assert!(!workspace.exists());
+        assert_eq!(app.pending_len(), 0);
+    }
+
+    #[test]
+    fn live_backup_queues_runner_without_copying_or_prompting() {
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "false");
+        let (mut screen, plan) = ranking_fixture(&app);
+        screen.backup_selected_live(&mut app);
+        let command = app.pending_cmd().unwrap();
+        assert_eq!(command.program, "sudo");
+        assert_eq!(command.tag, "mirrors-backup");
+        assert!(!std::path::Path::new(&command.args[5]).exists());
+        assert!(plan.target_mirrorlist.exists());
     }
 
     #[test]

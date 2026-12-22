@@ -391,7 +391,8 @@ mod tests {
     }
 
     fn has_fg(buf: &ratatui::buffer::Buffer, color: Color) -> bool {
-        buf.content.iter().any(|c| c.style().fg == Some(color))
+        let expected = crate::widgets::styled(color).fg.unwrap_or(Color::Reset);
+        buf.content.iter().any(|c| c.style().fg == Some(expected))
     }
 
     #[test]

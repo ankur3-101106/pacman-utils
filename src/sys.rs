@@ -3,8 +3,8 @@
 //
 // All pacman / AUR helper / reflector / filesystem queries live here so
 // screens only deal with plain data. Long-running interactive commands
-// are NOT run here — those go through App::run_external (see app.rs),
-// which suspends the TUI and hands the terminal to the child process.
+// are NOT run here — screens queue them through App::queue_ext (see
+// app.rs), which runs them on a PTY inside the dashboard's action pane.
 // ──────────────────────────────────────────────────────────────────────
 
 use std::collections::HashSet;

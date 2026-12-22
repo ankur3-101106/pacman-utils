@@ -15,6 +15,8 @@
 // - PreviewScreen itself never executes processes directly.
 // ──────────────────────────────────────────────────────────────────────
 
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -27,7 +29,11 @@ use ratatui::{
 use crate::{
     app::{App, Screen},
     cmd::CommandEngine,
-    tx::{run_preflight, PreflightEnv, PreflightResult, PreflightStatus, TransactionSpec},
+    sys::Job,
+    tx::{
+        run_preflight, PreflightEnv, PreflightResult, PreflightStatus, PreviewResult,
+        TransactionSpec,
+    },
     widgets::{self, Sev},
 };
 
@@ -37,27 +43,46 @@ pub struct PreviewScreen {
     preview_lines: Vec<String>,
     preview_note: Option<String>,
     scroll_offset: usize,
+    preparation: Option<Job<(PreflightResult, PreviewResult)>>,
 }
 
 impl PreviewScreen {
-    /// Construct a new PreviewScreen by evaluating preflight checks and generating
-    /// non-destructive preview output using the centralized CommandEngine.
+    /// Start background preflight checks and non-destructive preview generation.
+    /// Execution remains disabled until poll() receives the preparation result.
     pub fn new(tx: TransactionSpec, engine: &CommandEngine) -> Self {
-        let env = PreflightEnv::system(engine);
-        Self::with_env(tx, engine, &env)
+        Self::prepare(tx, engine, None)
     }
 
     /// Construct a PreviewScreen with a specific preflight environment.
     pub fn with_env(tx: TransactionSpec, engine: &CommandEngine, env: &PreflightEnv) -> Self {
-        let preflight = run_preflight(&tx, env);
-        let preview = tx.generate_preview(engine);
+        Self::prepare(tx, engine, Some(env.clone()))
+    }
+
+    fn prepare(tx: TransactionSpec, engine: &CommandEngine, env: Option<PreflightEnv>) -> Self {
+        let engine = engine.clone();
+        let pending_tx = tx.clone();
+        let preparation = Job::spawn("Checking transaction and preparing preview", move || {
+            let env = env.unwrap_or_else(|| PreflightEnv::system(&engine));
+            let preflight = run_preflight(&pending_tx, &env);
+            let preview = if preflight.is_blocked() {
+                PreviewResult {
+                    lines: Vec::new(),
+                    is_authoritative: false,
+                    note: Some("Resolve blocked checks before generating a preview.".to_string()),
+                }
+            } else {
+                pending_tx.generate_preview(&engine)
+            };
+            (preflight, preview)
+        });
 
         Self {
             tx,
-            preflight,
-            preview_lines: preview.lines,
-            preview_note: preview.note,
+            preflight: PreflightResult { checks: Vec::new() },
+            preview_lines: Vec::new(),
+            preview_note: Some("Preparing transaction preview…".to_string()),
             scroll_offset: 0,
+            preparation: Some(preparation),
         }
     }
 
@@ -83,6 +108,7 @@ impl PreviewScreen {
             preview_lines,
             preview_note,
             scroll_offset: 0,
+            preparation: None,
         }
     }
 
@@ -107,6 +133,10 @@ impl PreviewScreen {
     }
 
     fn proceed(&mut self, app: &mut App) {
+        if self.preparation.is_some() {
+            app.toast("Wait for the transaction checks to finish.", Sev::Info);
+            return;
+        }
         if self.preflight.is_blocked() {
             app.toast(
                 "Transaction is BLOCKED by preflight checks. Resolve issues before proceeding.",
@@ -154,12 +184,20 @@ impl PreviewScreen {
                     "Proceed with full system upgrade?".to_string()
                 }
                 crate::tx::OperationKind::RefreshDb => "Refresh package databases?".to_string(),
-                crate::tx::OperationKind::CleanCache => "Clean package cache?".to_string(),
+                crate::tx::OperationKind::CleanCache => {
+                    if self.tx.command.args.iter().any(|a| a == "-Scc") {
+                        "Remove ALL cached packages? This cannot be undone.".to_string()
+                    } else {
+                        format!("{}?", self.tx.command.note)
+                    }
+                }
                 _ => format!("Execute {}?", self.tx.command.note),
             };
             let danger = matches!(
                 self.tx.operation,
-                crate::tx::OperationKind::Remove | crate::tx::OperationKind::RemoveOrphans
+                crate::tx::OperationKind::Remove
+                    | crate::tx::OperationKind::RemoveOrphans
+                    | crate::tx::OperationKind::CleanCache
             );
             app.confirm(prompt, danger);
         } else {
@@ -171,6 +209,21 @@ impl PreviewScreen {
 }
 
 impl Screen for PreviewScreen {
+    fn poll(&mut self, _app: &mut App) {
+        if let Some((preflight, preview)) = self.preparation.as_mut().and_then(Job::poll) {
+            self.preflight = preflight;
+            self.preview_lines = preview.lines;
+            self.preview_note = preview.note;
+            self.preparation = None;
+        }
+    }
+
+    fn busy(&self) -> Option<(String, Instant)> {
+        self.preparation
+            .as_ref()
+            .map(|job| (job.label.clone(), job.started))
+    }
+
     fn handle_key(&mut self, app: &mut App, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -202,7 +255,11 @@ impl Screen for PreviewScreen {
     }
 
     fn on_confirm(&mut self, app: &mut App, yes: bool) {
-        if yes {
+        if yes
+            && self.preparation.is_none()
+            && !self.preflight.is_blocked()
+            && !app.settings().is_true("DRY_RUN")
+        {
             let cmd = self.tx.command.clone();
             app.pop();
             app.queue_ext(cmd);
@@ -232,7 +289,9 @@ impl Screen for PreviewScreen {
         let is_blocked = self.preflight.is_blocked();
         let has_warn = self.preflight.has_warnings();
 
-        let status_badge = if is_blocked {
+        let status_badge = if self.preparation.is_some() {
+            "CHECKING TRANSACTION"
+        } else if is_blocked {
             "✖ BLOCKED BY PREFLIGHT"
         } else if has_warn {
             "⚠ READY WITH WARNINGS"
@@ -358,7 +417,9 @@ impl Screen for PreviewScreen {
     }
 
     fn help_hints(&self) -> Vec<&'static str> {
-        if self.preflight.is_blocked() {
+        if self.preparation.is_some() {
+            vec!["esc cancel", "preparing preview"]
+        } else if self.preflight.is_blocked() {
             vec!["↑↓ scroll preview", "esc cancel", "✖ execution blocked"]
         } else {
             vec!["↑↓ scroll preview", "enter execute", "esc cancel"]
@@ -391,6 +452,66 @@ mod tests {
             preview_cmd: None,
             preview_note: None,
         }
+    }
+
+    #[test]
+    fn slow_preflight_does_not_block_constructor_or_allow_early_execution() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        let mut env = PreflightEnv::mock();
+        env.has_bin = std::sync::Arc::new(move |_| {
+            wait.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            true
+        });
+        let mut tx = dummy_tx();
+        tx.preview_cmd = Some(CommandSpec::capture("echo", &["preview-ready"]));
+        let mut screen = PreviewScreen::with_env(tx, &CommandEngine::new(), &env);
+        let mut app = App::new();
+        app.settings_mut().set("CONFIRM_ACTIONS", "false");
+        assert!(screen.busy().is_some());
+        screen.handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        screen.on_confirm(&mut app, true);
+        assert_eq!(app.pending_len(), 0);
+
+        // Both sudo and pacman checks use the injected executable probe.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while screen.busy().is_some() {
+            screen.poll(&mut app);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!screen.is_blocked());
+        assert_eq!(screen.preview_lines(), &["preview-ready"]);
+        screen.handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.pending_len(), 1);
+    }
+
+    #[test]
+    fn confirmation_cannot_bypass_blocked_or_dry_run_state() {
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "true");
+        let mut screen = PreviewScreen::with_preflight(
+            dummy_tx(),
+            PreflightResult { checks: vec![] },
+            vec![],
+            None,
+        );
+        screen.on_confirm(&mut app, true);
+        assert_eq!(app.pending_len(), 0);
+
+        app.settings_mut().set("DRY_RUN", "false");
+        screen.preflight.checks.push(PreflightCheck {
+            name: "blocked".into(),
+            status: PreflightStatus::Block,
+            message: "blocked".into(),
+        });
+        screen.on_confirm(&mut app, true);
+        assert_eq!(app.pending_len(), 0);
     }
 
     #[test]

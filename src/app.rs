@@ -279,9 +279,50 @@ impl App {
     }
 
     /// Queue an interactive external command. Executed right after the
-    /// next frame with the terminal handed over to the child process.
+    /// next frame on a PTY inside the dashboard's action pane.
     pub fn queue_ext(&mut self, cmd: ExtCmd) {
+        if self.settings.is_true("DRY_RUN") {
+            self.toast(format!("DRY_RUN: {}", cmd.note), widgets::Sev::Info);
+            return;
+        }
         self.pending.push_back(cmd);
+    }
+
+    /// Feedback must not consume the completion event: screens may need it
+    /// to validate output, refresh state, or queue the next step.
+    fn deliver_ext_result(&mut self) {
+        let Some((tag, ok)) = self.last_ext_result.take() else {
+            return;
+        };
+        if let Some((ok_msg, fail_msg, done_log)) = self.embedded_msgs.take() {
+            self.toast(
+                if ok { ok_msg } else { fail_msg },
+                if ok {
+                    widgets::Sev::Success
+                } else {
+                    widgets::Sev::Error
+                },
+            );
+            self.log(&done_log);
+        }
+        self.dispatch(move |screen, app| screen.on_ext_done(app, &tag, ok));
+    }
+
+    #[cfg(test)]
+    pub fn wait_for_idle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.dispatch(|screen, app| screen.poll(app));
+            if self
+                .screens
+                .last()
+                .is_none_or(|screen| screen.busy().is_none())
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "screen did not become idle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub fn toggle_help(&mut self) {
@@ -512,63 +553,51 @@ impl App {
         self.input_buffer.clone()
     }
 
+    /// Start one command without discarding its originating screen.
+    fn start_next_ext(&mut self, rows: u16, cols: u16) {
+        if !self.ext_active {
+            if let Some(cmd) = self.pending.pop_front() {
+                // Keep the originating screen alive for completion callbacks
+                // and multi-step workflows; the runner still uses the dashboard pane.
+                if self.settings.is_true("DRY_RUN") {
+                    self.toast(format!("DRY_RUN: {}", cmd.note), widgets::Sev::Info);
+                    return;
+                }
+                self.embedded_msgs = match (&cmd.ok_msg, &cmd.fail_msg, &cmd.done_log) {
+                    (Some(o), Some(f), Some(l)) => Some((o.clone(), f.clone(), l.clone())),
+                    _ => None,
+                };
+                match crate::screens::runpane::RunPane::with_engine(&self.engine, &cmd, rows, cols)
+                {
+                    Ok(pane) => {
+                        self.ext_active = true;
+                        self.embedded = Some(pane);
+                    }
+                    Err(e) => {
+                        let tag = cmd.tag.clone();
+                        self.toast(
+                            format!("Failed to run {}: {e}", cmd.program),
+                            widgets::Sev::Error,
+                        );
+                        self.complete_ext(&tag, false);
+                    }
+                }
+            }
+        }
+    }
+
     // ── Main Loop ───────────────────────────────────────────────────
 
     pub fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
         loop {
+            // Consume the previous command's feedback before another command
+            // can replace embedded_msgs.
+            self.deliver_ext_result();
             terminal.draw(|f| self.draw(f))?;
 
-            // Launch the next queued command inside an embedded pane.
-            // Serialized: one run pane at a time.
-            if !self.ext_active {
-                if let Some(cmd) = self.pending.pop_front() {
-                    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-                    // Commands always run on the dashboard's side pane:
-                    // return there no matter which screen queued them.
-                    self.screens.truncate(1);
-                    self.embedded_msgs = match (&cmd.ok_msg, &cmd.fail_msg, &cmd.done_log) {
-                        (Some(o), Some(f), Some(l)) => Some((o.clone(), f.clone(), l.clone())),
-                        _ => None,
-                    };
-                    match crate::screens::runpane::RunPane::with_engine(
-                        &self.engine,
-                        &cmd,
-                        rows,
-                        cols,
-                    ) {
-                        Ok(pane) => {
-                            self.ext_active = true;
-                            self.embedded = Some(pane);
-                        }
-                        Err(e) => {
-                            let tag = cmd.tag.clone();
-                            self.toast(
-                                format!("Failed to run {}: {e}", cmd.program),
-                                widgets::Sev::Error,
-                            );
-                            self.dispatch(move |screen, app| screen.on_ext_done(app, &tag, false));
-                        }
-                    }
-                }
-            }
-
-            // Deliver a finished command's result: ExtCmd::result
-            // messages are handled app-level; everything else routes to
-            // the queuing screen (dashboard RunSpecs).
-            if let Some((tag, ok)) = self.last_ext_result.take() {
-                if let Some((ok_msg, fail_msg, done_log)) = self.embedded_msgs.take() {
-                    if ok {
-                        self.toast(ok_msg, widgets::Sev::Success);
-                    } else {
-                        self.toast(fail_msg, widgets::Sev::Error);
-                    }
-                    self.log(&done_log);
-                } else {
-                    let tag2 = tag.clone();
-                    self.dispatch(move |screen, app| screen.on_ext_done(app, &tag2, ok));
-                    let _ = tag;
-                }
-            }
+            let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            self.start_next_ext(rows, cols);
+            self.deliver_ext_result();
 
             if self.quit {
                 break;
@@ -608,6 +637,81 @@ mod bleed_tests {
     use super::*;
     use crate::screens::viewer::ViewerScreen;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn completion_with_feedback_still_notifies_screen_once() {
+        struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>);
+        impl Screen for Recorder {
+            fn handle_key(&mut self, _app: &mut App, _key: KeyEvent) {}
+            fn on_ext_done(&mut self, _app: &mut App, tag: &str, ok: bool) {
+                self.0.lock().unwrap().push((tag.to_string(), ok));
+            }
+        }
+
+        for ok in [true, false] {
+            let mut app = App::new();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            app.push(Box::new(Recorder(events.clone())));
+            app.embedded_msgs = Some(("success".into(), "failure".into(), "test".into()));
+            app.last_ext_result = Some(("mirrors-rank-generate".into(), ok));
+            app.deliver_ext_result();
+            app.deliver_ext_result();
+
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![("mirrors-rank-generate".into(), ok)]
+            );
+            assert_eq!(
+                app.toast.as_ref().unwrap().msg,
+                if ok { "success" } else { "failure" }
+            );
+            assert_eq!(app.screen_count(), 2);
+        }
+    }
+
+    #[test]
+    fn dry_run_blocks_direct_command_queueing() {
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "true");
+        app.queue_ext(ExtCmd::interactive("wipe", "sudo", &["pacman", "-Scc"]));
+        assert_eq!(app.pending_len(), 0);
+        assert!(app.toast.as_ref().unwrap().msg.starts_with("DRY_RUN:"));
+    }
+
+    #[test]
+    fn command_launch_preserves_origin_and_reports_spawn_failure() {
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "false");
+        app.push(ViewerScreen::from_text("origin", "keep this screen"));
+        app.queue_ext(
+            ExtCmd::interactive("missing", "/nonexistent/archman-command", &[]).result(
+                "success",
+                "spawn failed",
+                "test",
+            ),
+        );
+        app.start_next_ext(24, 80);
+        assert_eq!(app.screen_count(), 2);
+        assert!(!app.ext_active);
+        assert_eq!(
+            app.last_ext_result.as_ref(),
+            Some(&("missing".into(), false))
+        );
+        app.deliver_ext_result();
+        assert_eq!(app.toast.as_ref().unwrap().msg, "spawn failed");
+    }
+
+    #[test]
+    fn dry_run_enabled_after_queueing_still_prevents_launch() {
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "false");
+        app.queue_ext(ExtCmd::interactive("test", "echo", &["must not run"]));
+        app.settings_mut().set("DRY_RUN", "true");
+        app.start_next_ext(24, 80);
+        assert!(app.embedded.is_none());
+        assert!(!app.ext_active);
+        assert_eq!(app.pending_len(), 0);
+    }
 
     fn text_of(term: &ratatui::Terminal<TestBackend>) -> String {
         term.backend()

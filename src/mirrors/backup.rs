@@ -176,70 +176,10 @@ pub fn create_backup_fs(target: &Path) -> Result<BackupEntry, String> {
     })
 }
 
-/// Create a backup of a target mirrorlist file.
-/// Attempts direct filesystem copying first (succeeds if running as root or file is user-writable).
-/// If permission is denied, attempts privileged copy via `sudo -n cp` or `sudo cp`.
+/// Create a backup without invoking subprocesses or prompting for privileges.
+/// UI callers needing elevation must queue `build_backup_command` in the runner.
 pub fn create_backup(target: &Path) -> Result<BackupEntry, String> {
-    match create_backup_fs(target) {
-        Ok(entry) => Ok(entry),
-        Err(err) => {
-            if !target.exists() {
-                return Err(err);
-            }
-            let backup_path = generate_backup_path(target);
-            let legacy = legacy_backup_path(target);
-            let target_str = target.to_string_lossy().into_owned();
-            let backup_str = backup_path.to_string_lossy().into_owned();
-            let legacy_str = legacy.to_string_lossy().into_owned();
-
-            let cmd_str = "cp -p \"$1\" \"$2\" && cp -p \"$1\" \"$3\"".to_string();
-            // Try sudo -n first
-            let status = std::process::Command::new("sudo")
-                .args([
-                    "-n",
-                    "sh",
-                    "-c",
-                    &cmd_str,
-                    "backup-mirrorlist",
-                    &target_str,
-                    &backup_str,
-                    &legacy_str,
-                ])
-                .status();
-
-            let success = match status {
-                Ok(s) if s.success() => true,
-                _ => {
-                    let s2 = std::process::Command::new("sudo")
-                        .args([
-                            "sh",
-                            "-c",
-                            &cmd_str,
-                            "backup-mirrorlist",
-                            &target_str,
-                            &backup_str,
-                            &legacy_str,
-                        ])
-                        .status();
-                    matches!(s2, Ok(s) if s.success())
-                }
-            };
-
-            if success && backup_path.exists() {
-                let (active, _) = parse_mirrorlist_file(&backup_path);
-                let md = fs::metadata(&backup_path).map_err(|e| e.to_string())?;
-                Ok(BackupEntry {
-                    mirrorlist_path: target.to_path_buf(),
-                    backup_path,
-                    timestamp: current_timestamp(),
-                    mirror_count: active.len(),
-                    size_bytes: md.len(),
-                })
-            } else {
-                Err(err)
-            }
-        }
-    }
+    create_backup_fs(target)
 }
 
 /// Construct external command spec to create a privileged backup.
@@ -380,29 +320,14 @@ pub fn list_backups(target: &Path) -> Vec<BackupEntry> {
 pub fn restore_backup_fs(backup_path: &Path, target_path: &Path) -> Result<(), String> {
     validate_backup(backup_path)?;
 
-    // Create safety backup of the existing target if it exists
-    if target_path.exists() {
-        let _ = create_backup_fs(target_path);
-    }
-
-    // Atomic replacement using temp file next to target
-    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
-    let temp_path = parent.join(format!(
-        ".restore_tmp_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-
-    fs::copy(backup_path, &temp_path)
-        .map_err(|e| format!("Failed to copy backup to temporary file: {e}"))?;
-
-    // Rename atomically
-    if let Err(e) = fs::rename(&temp_path, target_path) {
-        let _ = fs::remove_file(&temp_path);
+    let command = build_restore_command(backup_path, target_path);
+    let result = crate::cmd::CommandEngine::new()
+        .run_capture(&CommandSpec::capture_owned("sh", &command.args[1..]))
+        .map_err(|e| e.to_string())?;
+    if !result.is_success() {
         return Err(format!(
-            "Failed to atomically replace target mirrorlist: {e}"
+            "Failed to restore mirrorlist: {}",
+            result.stderr_trimmed()
         ));
     }
 
@@ -411,10 +336,17 @@ pub fn restore_backup_fs(backup_path: &Path, target_path: &Path) -> Result<(), S
 
 /// Construct command spec to restore a backup with root privileges.
 pub fn build_restore_command(backup_path: &Path, target_path: &Path) -> CommandSpec {
-    let backup_str = backup_path.to_string_lossy().into_owned();
-    let target_str = target_path.to_string_lossy().into_owned();
-
-    let args = vec!["cp".to_string(), "-p".to_string(), backup_str, target_str];
+    let target_path = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+    let safety_backup = generate_backup_path(&target_path).with_extension(format!(
+        "{}.{}",
+        current_file_timestamp(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    ));
+    let args =
+        super::ranking::atomic_replace_args(&target_path, &safety_backup, backup_path, false);
 
     CommandSpec::new("mirrors-restore", "sudo", &args)
         .note(format!("Restore {} from backup", target_path.display()))
