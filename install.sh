@@ -32,9 +32,13 @@ if command -v cargo &>/dev/null; then
     CARGO=cargo
 elif [[ -x "$HOME/.cargo/bin/cargo" ]]; then
     CARGO="$HOME/.cargo/bin/cargo"
-elif [[ -n "${SUDO_USER:-}" && -x "$(eval echo ~$SUDO_USER)/.cargo/bin/cargo" ]]; then
-    CARGO="$(eval echo ~$SUDO_USER)/.cargo/bin/cargo"
-elif [[ -x "/usr/bin/cargo" ]]; then
+elif [[ -n "${SUDO_USER:-}" ]] && command -v getent &>/dev/null; then
+    sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)" || sudo_home=""
+    if [[ -n "$sudo_home" && -x "$sudo_home/.cargo/bin/cargo" ]]; then
+        CARGO="$sudo_home/.cargo/bin/cargo"
+    fi
+fi
+if [[ -z "$CARGO" && -x "/usr/bin/cargo" ]]; then
     CARGO="/usr/bin/cargo"
 fi
 
@@ -61,14 +65,22 @@ else
     fi
     SRC_DIR="$(mktemp -d "${TMPDIR:-/tmp}/archman-build.XXXXXX")"
     IS_TEMP_CLONE=1
-    trap 'if [[ "$IS_TEMP_CLONE" -eq 1 && -d "$SRC_DIR" ]]; then rm -rf "$SRC_DIR"; fi' EXIT INT TERM
+    trap 'if [[ "$IS_TEMP_CLONE" -eq 1 && -d "$SRC_DIR" ]]; then rm -rf "$SRC_DIR"; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     git clone --depth=1 "$REPO_URL" "$SRC_DIR" --quiet
 fi
 
 echo "  Building archman (release mode)..."
-(cd "$SRC_DIR" && "$CARGO" build --release)
+# Specify the output directory explicitly so Cargo configuration cannot make
+# us pick up an old binary from a different build directory.
+BUILD_DIR="${CARGO_TARGET_DIR:-$SRC_DIR/target}"
+if [[ "$BUILD_DIR" != /* ]]; then
+    BUILD_DIR="$SRC_DIR/$BUILD_DIR"
+fi
+(cd "$SRC_DIR" && "$CARGO" build --release --locked --target-dir "$BUILD_DIR")
 
-BIN="$SRC_DIR/target/release/archman"
+BIN="$BUILD_DIR/release/archman"
 if [[ ! -x "$BIN" ]]; then
     echo "  ERROR: build finished but no binary was produced at:"
     echo "    $BIN"
@@ -81,13 +93,13 @@ echo "  ✔ Build complete: $BIN ($SIZE)"
 echo ""
 
 # Handle user input even when script is piped via curl ... | bash
-reply="y"
+reply="n"
 if [[ "$AUTO_YES" -eq 1 ]]; then
     reply="y"
 elif [[ -t 0 ]]; then
-    read -rp "  Install to $INSTALL_BIN? [Y/n] " reply || reply="y"
+    read -rp "  Install to $INSTALL_BIN? [Y/n] " reply || reply="n"
 elif [[ -c /dev/tty ]]; then
-    read -rp "  Install to $INSTALL_BIN? [Y/n] " reply </dev/tty || reply="y"
+    { read -rp "  Install to $INSTALL_BIN? [Y/n] " reply </dev/tty; } || reply="n"
 fi
 
 if [[ "$reply" =~ ^[Nn] ]]; then
@@ -109,12 +121,19 @@ fi
 
 echo ""
 echo "  Installing to $INSTALL_BIN..."
+# Stage beside the destination so replacement is atomic, including when the
+# old executable is running. A failed copy leaves the installed binary intact.
+INSTALL_SCRIPT='set -eu
+stage=$(mktemp "${2}.XXXXXX")
+trap '\''rm -f -- "$stage"'\'' EXIT
+trap '\''exit 1'\'' HUP INT TERM
+install -m 755 -- "$1" "$stage"
+mv -fT -- "$stage" "$2"
+'
 if [[ $EUID -eq 0 ]]; then
-    cp "$BIN" "$INSTALL_BIN"
-    chmod 755 "$INSTALL_BIN"
+    bash -c "$INSTALL_SCRIPT" archman-install "$BIN" "$INSTALL_BIN"
 else
-    sudo cp "$BIN" "$INSTALL_BIN"
-    sudo chmod 755 "$INSTALL_BIN"
+    sudo bash -c "$INSTALL_SCRIPT" archman-install "$BIN" "$INSTALL_BIN"
 fi
 
 echo ""

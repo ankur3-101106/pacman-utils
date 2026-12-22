@@ -34,6 +34,11 @@ jobs:
       - name: Run test suite
         run: cargo test --all
 
+      - name: Check installer scripts
+        run: |
+          bash -n install.sh
+          python3 -m unittest discover -s scripts/tests -v
+
       - name: Build release binary
         run: cargo build --release
 
