@@ -6,8 +6,8 @@ archman is a system tool that runs privileged commands on your machine — pleas
 
 | Version | Supported |
 |---------|-----------|
-| 2.3.x | ✅ current release line |
-| 2.0.x–2.2.x | Upgrade to the current release line |
+| 2.4.x | ✅ current release line |
+| 2.0.x–2.3.x | Upgrade to the current release line |
 | 1.x (bash edition) | ❌ removed in v2 — please upgrade |
 
 Fixes awaiting a release are recorded under [Unreleased](CHANGELOG.md#unreleased). A source checkout can contain fixes that a previously downloaded binary does not yet include.

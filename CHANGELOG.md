@@ -7,11 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-23
+
+### Added
+- Add a centered file-picker overlay for Install from File with background discovery and `fzf --filter` matching; preserve literal paths and retain manual entry with **m**.
+- **Install from File** in Packages: install AppImages for the current user with an optional desktop launcher, or native Arch package files through `pacman -U`.
+- Local file validation, background inspection, transaction previews, confirmation controls, and dry-run support. Generic archives and source builds remain unsupported.
+
 ### Documentation
 - Align the README, developer guidance, and security policy with current source behavior; add configuration examples, installation/update/removal details, and explicit mirror-workflow limitations.
-- Label the historical dashboard screenshot and replace the machine-local source link.
+- Add v2.4.0 dashboard and file-picker screenshots; keep the historical screenshot for reference.
 
 ### Fixed
+- Keep the file picker inside the TUI and responsive during scans; show empty results and errors instead of silently exiting, and support symlinked download directories without loops.
 - Build the installer with locked dependencies and an explicit target directory, preserve existing installations on copy failure, and skip installation when no confirmation can be read.
 - Honor native confirmation settings in embedded installers and preserve Homebrew user configuration when uninstallation fails or is cancelled; add installer regression tests to CI.
 - Deliver command completion callbacks even when result feedback is attached, and retain the originating screen during embedded commands.

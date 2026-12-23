@@ -8,6 +8,7 @@ pub mod groups;
 pub mod home;
 pub mod info;
 pub mod install;
+pub mod localinstall;
 pub mod lockfile;
 pub mod mirrors;
 pub mod packages;

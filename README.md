@@ -13,7 +13,7 @@
   <a href="https://www.archlinux.org/"><img src="https://img.shields.io/badge/Arch_Linux-1793D1?style=for-the-badge&logo=arch-linux&logoColor=white" alt="Arch Linux" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" /></a>
   <a href="https://github.com/ratatui/ratatui"><img src="https://img.shields.io/badge/Ratatui_TUI-3B007D?style=for-the-badge&logo=windowsterminal&logoColor=white" alt="Ratatui" /></a>
-  <a href="https://github.com/ankur3-101106/pacman-utils/releases"><img src="https://img.shields.io/badge/Version-2.3.0-1E89C8?style=for-the-badge" alt="version" /></a>
+  <a href="https://github.com/ankur3-101106/pacman-utils/releases"><img src="https://img.shields.io/badge/Version-2.4.0-1E89C8?style=for-the-badge" alt="version" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL_2.0-5856D6?style=for-the-badge" alt="GPL-2.0" /></a>
 
   <br />
@@ -32,7 +32,7 @@
 
 ## 📦 Installation
 
-This README describes the current source checkout. Changes awaiting release are listed under [Unreleased in the changelog](CHANGELOG.md#unreleased); previously downloaded binaries may behave differently.
+Current release: **[archman v2.4.0](https://github.com/ankur3-101106/pacman-utils/releases/tag/v2.4.0)**. This version adds local AppImage/Arch-package installation and an in-TUI file picker. See the [v2.4.0 changelog](CHANGELOG.md#240---2026-12-23) for the complete changes. The TUI version label and `archman --version` both use the package version.
 
 ### Requirements
 
@@ -74,6 +74,8 @@ cd pacman-utils
 ```
 
 ### Direct Release Binary
+
+The **v2.4.0** [archman binary](https://github.com/ankur3-101106/pacman-utils/releases/download/v2.4.0/archman) targets Linux x86_64 and requires glibc 2.39 or newer. Download [SHA256SUMS](https://github.com/ankur3-101106/pacman-utils/releases/download/v2.4.0/SHA256SUMS) alongside it and verify with `sha256sum -c SHA256SUMS`.
 
 Check the [Releases](https://github.com/ankur3-101106/pacman-utils/releases) page for downloadable assets. If a release supplies an `archman` binary, verify that its architecture and Linux runtime requirements match your machine before installing the downloaded file:
 
@@ -132,10 +134,10 @@ User settings, favorites, and logs remain in `~/.config/archman/`; remove that d
 <br />
 
 <p align="center">
-  <img src="img/snapshot.png" alt="archman v2.2.1 dashboard — category sidebar, action list, system summary and command list" width="100%" />
+  <img src="img/archman-v2.4.0-dashboard.png" alt="archman v2.4.0 dashboard with Install from File, category sidebar and system summary" width="100%" />
 </p>
 
-*Screenshot from v2.2.1; current mirror management and some labels differ.*
+*archman v2.4.0 — dashboard. The version appears below the ARCHMAN logo.*
 
 ---
 
@@ -143,7 +145,7 @@ User settings, favorites, and logs remain in `~/.config/archman/`; remove that d
 
 | | Feature | Description |
 |---|---|---|
-| 📦 | **Packages** | Install (official + AUR, dry-run mode), search, remove (3 strategies), browse, file ownership, package info, history, transaction log, reinstall, orphans, export/import lists |
+| 📦 | **Packages** | Install (official + AUR or local AppImage/Arch package files, dry-run mode), search, remove (3 strategies), browse, file ownership, package info, history, transaction log, reinstall, orphans, export/import lists |
 | 🛡 | **Preflight & Preview** | Preflight safety checks (database lock, active PIDs, disk space, privileges, network) and non-destructive transaction previews before execution |
 | ⬆ | **System** | Update check (`checkupdates`), database refresh, full upgrades via pacman or your AUR helper |
 | 🧹 | **Maintenance** | Cache cleaning (`paccache -rkN`, `-Sc`, `-Scc`), `db.lck` inspection and manual removal |
@@ -153,6 +155,27 @@ User settings, favorites, and logs remain in `~/.config/archman/`; remove that d
 | ⚙ | **Settings** | AUR helper (`yay`/`paru`), dry-run mode, independent confirmation controls, logging, cache retention |
 
 ---
+
+## Install from File
+
+Open **Packages → Install from File** or press **f** in that screen to open a centered file-picker window inside the dashboard, like the **?** shortcuts overlay. Type part of a filename, use **↑/↓** to select it, and press **Enter**. The popup uses [`fzf`](https://github.com/junegunn/fzf) for matching in the background. Press **Enter** again in the file details to open the transaction preview. **Esc** or **Ctrl+C** closes only the picker; **Ctrl+U** clears the search.
+
+The picker lists supported files under your home and current directories, skipping hidden directories, `node_modules`, and `target`. Press **f** to browse again or **m** to enter a path manually (including paths outside those directories). If `fzf` is unavailable, manual entry opens automatically. Scanning runs in the background, and an empty list stays open with an explanation rather than disappearing. Symlinked download directories are included, with cycle detection. Manual paths support `~/`, relative paths, and spaces; enter them without shell quotes or backslash escaping. File selection also works in dry-run mode.
+
+| File | Installation |
+|---|---|
+| `.AppImage` (type 1 or 2) | Checks the file header, copies to `~/.local/share/archman/appimages/<filename>`, and sets executable permissions. Press **d** before previewing to toggle creation of a desktop-menu launcher. |
+| Native Arch packages, such as `.pkg.tar.zst` and `.pkg.tar.xz` | Uses [`pacman -U`](https://man.archlinux.org/man/pacman.8), with a print-only preview. A failed package preview blocks installation. Pacman retains its package checks and may download missing dependencies. |
+
+Generic `.tar.gz`, `.tar.xz`, `.zip`, other portable archives, and source builds are unsupported. Native package suffixes also include `.pkg.tar`, `.pkg.tar.gz`, `.pkg.tar.bz2`, `.pkg.tar.lz4`, and `.pkg.tar.lzo`; pacman must validate their contents.
+
+AppImages are copied without being executed, extracted, or built. Installation uses your user account, and an existing AppImage with the same filename is replaced atomically; the preview identifies replacements. Optional launchers are written to `~/.local/share/applications/archman-<filename>.desktop`, using the [desktop-entry quoting rules](https://specifications.freedesktop.org/desktop-entry-spec/latest/exec-variables.html). AppImages are separate from pacman's installed-package list. To remove one, delete its installed file and its matching launcher, if created.
+
+Both flows use transaction previews and `CONFIRM_ACTIONS`. `DRY_RUN=true` prevents installation and launcher creation. Native packages also respect `NATIVE_CONFIRM`.
+
+![archman v2.4.0 centered file-picker overlay](img/archman-v2.4.0-file-picker.png)
+
+*The v2.4.0 picker stays inside the dashboard. Example filenames are demonstration data; no application installation is running.*
 
 ## 🛡 Preflight Checks & Transaction Preview
 
@@ -290,6 +313,7 @@ Queued interactive commands run on a dedicated pseudo-terminal (PTY) **inside th
 | `sudo` | **Required for privileged actions** | Runs package and system maintenance commands |
 | `curl` | *Optional at runtime* | HTTP mirror benchmarking and downloaded repository installers |
 | `pciutils` | *Optional* | GPU identification through `lspci` |
+| `fzf` | *Optional* | Fuzzy matching in the Install from File popup; manual entry remains available |
 | Rust Toolchain | **Build Only** | [rustup](https://rustup.rs) or `sudo pacman -S rust` |
 | `yay` / `paru` | *Optional* | AUR helper integration |
 | `brew` | *Optional* | Homebrew package manager support |
@@ -370,11 +394,13 @@ archman --help
 
 ```
 pacman-utils/
-├── Cargo.toml            # package manifest — archman v2.3.0
+├── Cargo.toml            # package manifest — archman v2.4.0
 ├── Cargo.lock            # locked dependency versions
 ├── install.sh            # builds (release), then asks to install to /usr/local/bin
 ├── img/
 │   ├── archman-logo.svg  # official logo
+│   ├── archman-v2.4.0-dashboard.png   # current dashboard
+│   ├── archman-v2.4.0-file-picker.png # centered file picker
 │   └── snapshot.png      # historical v2.2.1 dashboard screenshot
 ├── LICENSE               # GPL-2.0
 ├── .github/
@@ -390,6 +416,8 @@ pacman-utils/
     ├── settings.rs       # ~/.config/archman — settings, favorites, activity log
     ├── sys.rs            # pacman / AUR / reflector wrappers, capability detection, background jobs
     ├── fuzzy.rs          # subsequence fuzzy matcher
+    ├── filepicker.rs     # centered file picker with background discovery and fzf matching
+    ├── local.rs          # local AppImage and native package installation plans
     ├── mirrors/
     │   ├── mod.rs           # mirror module exports
     │   ├── model.rs         # providers, targets, capabilities, results
@@ -406,6 +434,7 @@ pacman-utils/
         ├── runpane.rs       # embedded command runner pane
         ├── preview.rs       # transaction preflight & preview modal screen
         ├── install.rs       # install packages — fuzzy search, details, review, install
+        ├── localinstall.rs  # Install from File: path selection, inspection, launcher toggle
         ├── search.rs        # search official repos + AUR
         ├── remove.rs        # remove packages (-R / -Rs / -Rns)
         ├── packages.rs      # browse, files, owner query, info, history, txn log, reinstall, orphans

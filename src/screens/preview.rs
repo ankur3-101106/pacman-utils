@@ -63,7 +63,7 @@ impl PreviewScreen {
         let pending_tx = tx.clone();
         let preparation = Job::spawn("Checking transaction and preparing preview", move || {
             let env = env.unwrap_or_else(|| PreflightEnv::system(&engine));
-            let preflight = run_preflight(&pending_tx, &env);
+            let mut preflight = run_preflight(&pending_tx, &env);
             let preview = if preflight.is_blocked() {
                 PreviewResult {
                     lines: Vec::new(),
@@ -73,6 +73,16 @@ impl PreviewScreen {
             } else {
                 pending_tx.generate_preview(&engine)
             };
+            if pending_tx.operation == crate::tx::OperationKind::InstallFile
+                && pending_tx.preview_cmd.is_some()
+                && !preview.is_authoritative
+            {
+                preflight.checks.push(crate::tx::PreflightCheck {
+                    name: "Package Preview".into(),
+                    status: PreflightStatus::Block,
+                    message: "Pacman could not validate or resolve the local package. See preview output.".into(),
+                });
+            }
             (preflight, preview)
         });
 
@@ -156,7 +166,7 @@ impl PreviewScreen {
 
         if app.settings().is_true("CONFIRM_ACTIONS") {
             let prompt = match self.tx.operation {
-                crate::tx::OperationKind::Install => {
+                crate::tx::OperationKind::Install | crate::tx::OperationKind::InstallFile => {
                     format!("Install {}?", self.tx.targets.join(", "))
                 }
                 crate::tx::OperationKind::Remove => {
@@ -452,6 +462,33 @@ mod tests {
             preview_cmd: None,
             preview_note: None,
         }
+    }
+
+    #[test]
+    fn invalid_native_package_preview_blocks_installation() {
+        let fixture = crate::local::tests::Fixture::new();
+        let path = fixture.0.join("broken.pkg.tar.zst");
+        std::fs::write(&path, "not an Arch package").unwrap();
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "false");
+        app.settings_mut().set("CONFIRM_ACTIONS", "false");
+        let mut tx = TransactionSpec::install_local_package(app.settings(), path.to_str().unwrap());
+        tx.preview_cmd = Some(CommandSpec::capture(
+            "sh",
+            &["-c", "echo invalid-package >&2; exit 1"],
+        ));
+        let mut screen = PreviewScreen::with_env(tx, &CommandEngine::new(), &PreflightEnv::mock());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while screen.busy().is_some() {
+            screen.poll(&mut app);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(screen.is_blocked());
+        assert_eq!(screen.preview_lines(), &["invalid-package"]);
+        screen.handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        screen.on_confirm(&mut app, true);
+        assert_eq!(app.pending_len(), 0);
     }
 
     #[test]

@@ -329,6 +329,9 @@ mod open {
     pub fn install(app: &App) -> Box<dyn Screen> {
         Box::new(install::InstallScreen::new(app))
     }
+    pub fn install_file(_: &App) -> Box<dyn Screen> {
+        Box::new(localinstall::LocalInstallScreen::new())
+    }
     pub fn search(app: &App) -> Box<dyn Screen> {
         Box::new(search::SearchScreen::new(app))
     }
@@ -438,11 +441,16 @@ macro_rules! action {
     };
 }
 
-pub static PACKAGES: [ActionDef; 15] = [
+pub static PACKAGES: [ActionDef; 16] = [
     action!(
         "Install Package",
         "Fuzzy-search every repository and AUR package, review details, install.",
         open::install
+    ),
+    action!(
+        "Install from File",
+        "Install an AppImage or native Arch package file. Generic archives are unsupported.",
+        open::install_file
     ),
     action!(
         "Search Packages",

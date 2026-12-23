@@ -7,7 +7,9 @@
 
 mod app;
 pub mod cmd;
+mod filepicker;
 mod fuzzy;
+mod local;
 pub mod mirrors;
 mod pty;
 mod screens;
@@ -58,9 +60,8 @@ fn run_tui() -> io::Result<()> {
         original_hook(info);
     }));
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    enter_tui()?;
+    let stdout = io::stdout();
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -68,6 +69,13 @@ fn run_tui() -> io::Result<()> {
 
     restore_terminal()?;
     result
+}
+
+/// Enter the dashboard's alternate screen in raw mode.
+pub fn enter_tui() -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    Ok(())
 }
 
 /// Return the terminal to cooked mode / normal screen. Safe to call twice.
@@ -95,6 +103,7 @@ Configuration:
   {settings_dir}/archman.log            Activity log
 
 Dependencies (optional):
+  fzf               Fuzzy file picker for Install from File
   yay / paru        AUR helper
   brew              Homebrew package manager
   reflector         Mirror management (Arch Linux)

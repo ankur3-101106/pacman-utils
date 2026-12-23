@@ -58,6 +58,14 @@ pub trait Screen {
 
     /// A queued external command finished; `ok` is its exit status.
     fn on_ext_done(&mut self, _app: &mut App, _tag: &str, _ok: bool) {}
+
+    /// A read-only file picker finished or was cancelled.
+    fn on_file_selected(
+        &mut self,
+        _app: &mut App,
+        _result: Result<Option<std::path::PathBuf>, String>,
+    ) {
+    }
 }
 
 // ── External command spec ───────────────────────────────────────────
@@ -113,6 +121,7 @@ pub struct App {
     caps: Caps,
     engine: CommandEngine,
     preflight_env: Option<crate::tx::PreflightEnv>,
+    file_picker: Option<crate::filepicker::FilePicker>,
 }
 
 impl Default for App {
@@ -144,6 +153,7 @@ impl App {
             caps,
             engine,
             preflight_env: None,
+            file_picker: None,
         };
         log_action(
             &app.settings,
@@ -206,6 +216,7 @@ impl App {
 
     /// Close the top screen; quitting if it was the last one.
     pub fn pop(&mut self) {
+        self.file_picker = None;
         if self.dispatch_depth <= 1 {
             self.quit = true;
         } else {
@@ -288,6 +299,15 @@ impl App {
         self.pending.push_back(cmd);
     }
 
+    /// File selection is read-only and remains available in dry-run mode.
+    pub fn queue_file_picker(&mut self, picker: crate::filepicker::FilePicker) {
+        self.file_picker = Some(picker);
+    }
+
+    pub fn cancel_file_picker(&mut self) {
+        self.file_picker = None;
+    }
+
     /// Feedback must not consume the completion event: screens may need it
     /// to validate output, refresh state, or queue the next step.
     fn deliver_ext_result(&mut self) {
@@ -352,6 +372,14 @@ impl App {
         // The cheatsheet overlay swallows one key to close itself.
         if self.help_open {
             self.help_open = false;
+            return;
+        }
+
+        if let Some(picker) = self.file_picker.as_mut() {
+            if let Some(selection) = picker.handle_key(key) {
+                self.file_picker = None;
+                self.dispatch(move |screen, app| screen.on_file_selected(app, Ok(selection)));
+            }
             return;
         }
 
@@ -477,6 +505,10 @@ impl App {
 
         self.draw_modal(f);
 
+        if let Some(picker) = self.file_picker.as_mut() {
+            picker.draw(f);
+        }
+
         // Shortcuts cheatsheet on top of everything.
         if self.help_open {
             widgets::render_help_overlay(f);
@@ -590,6 +622,12 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
         loop {
+            if self.quit {
+                break;
+            }
+            if let Some(picker) = self.file_picker.as_mut() {
+                picker.poll();
+            }
             // Consume the previous command's feedback before another command
             // can replace embedded_msgs.
             self.deliver_ext_result();
@@ -637,6 +675,79 @@ mod bleed_tests {
     use super::*;
     use crate::screens::viewer::ViewerScreen;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn empty_picker_remains_an_overlay_and_ctrl_c_closes_it_without_quitting() {
+        let fixture = crate::local::tests::Fixture::new();
+        let mut app = App::new();
+        app.queue_file_picker(
+            crate::filepicker::FilePicker::for_user(&fixture.0, &fixture.0).unwrap(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.file_picker.as_mut().unwrap().poll();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            if text_of(&terminal).contains("No supported files found") {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let text = text_of(&terminal);
+        assert!(text.contains("Categories"), "dashboard must remain visible");
+        assert!(text.contains("fzf picker"));
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            app.file_picker.is_some(),
+            "empty Enter must not close the picker"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.file_picker.is_none());
+        assert!(!app.quit);
+        assert_eq!(app.pending_len(), 0);
+    }
+
+    #[test]
+    fn popup_selection_returns_to_file_details_without_queueing_an_install() {
+        let fixture = crate::local::tests::Fixture::new();
+        let file = fixture.appimage("chosen file.AppImage");
+        let mut app = App::new();
+        app.push(Box::new(
+            crate::screens::localinstall::LocalInstallScreen::new(),
+        ));
+        app.queue_file_picker(
+            crate::filepicker::FilePicker::for_user(&fixture.0, &fixture.0).unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.file_picker.is_some() {
+            app.file_picker.as_mut().unwrap().poll();
+            app.on_key(KeyEvent::from(KeyCode::Enter));
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.wait_for_idle();
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(text_of(&terminal).contains(file.path.file_name().unwrap().to_str().unwrap()));
+        assert!(text_of(&terminal).contains("Type: AppImage"));
+        assert_eq!(app.screen_count(), 2);
+        assert_eq!(app.pending_len(), 0);
+    }
+
+    #[test]
+    fn read_only_file_picker_is_available_in_dry_run() {
+        let fixture = crate::local::tests::Fixture::new();
+        let mut app = App::new();
+        app.settings_mut().set("DRY_RUN", "true");
+        app.queue_file_picker(
+            crate::filepicker::FilePicker::for_user(&fixture.0, &fixture.0).unwrap(),
+        );
+        assert!(app.file_picker.is_some());
+        assert_eq!(app.pending_len(), 0);
+        app.cancel_file_picker();
+        assert!(app.file_picker.is_none());
+    }
 
     #[test]
     fn completion_with_feedback_still_notifies_screen_once() {

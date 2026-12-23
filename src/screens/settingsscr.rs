@@ -327,6 +327,7 @@ impl DepsCheckScreen {
 
         let yay = sys::has_bin("yay");
         let paru = sys::has_bin("paru");
+        let fzf = sys::has_bin("fzf");
 
         let push_row =
             |lines: &mut Vec<Vec<Span<'static>>>, name: &str, desc: &str, present: bool| {
@@ -352,6 +353,7 @@ impl DepsCheckScreen {
         push_row(&mut lines, "paru", "alternative AUR helper", paru);
         push_row(&mut lines, "brew", "Homebrew package manager", caps.brew);
         push_row(&mut lines, "reflector", "mirror management", caps.reflector);
+        push_row(&mut lines, "fzf", "local application file picker", fzf);
         push_row(
             &mut lines,
             "paccache",
@@ -369,6 +371,9 @@ impl DepsCheckScreen {
         // go through Settings ▸ Change AUR Helper.
         if !caps.reflector {
             missing.push("reflector".into());
+        }
+        if !fzf {
+            missing.push("fzf".into());
         }
         if !caps.paccache {
             missing.push("pacman-contrib".into());

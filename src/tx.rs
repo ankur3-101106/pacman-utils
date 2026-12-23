@@ -17,6 +17,7 @@ pub const DISK_WARN_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GB
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperationKind {
     Install,
+    InstallFile,
     Remove,
     Reinstall,
     Upgrade,
@@ -31,6 +32,7 @@ impl std::fmt::Display for OperationKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OperationKind::Install => write!(f, "Install"),
+            OperationKind::InstallFile => write!(f, "Install from File"),
             OperationKind::Remove => write!(f, "Remove"),
             OperationKind::Reinstall => write!(f, "Reinstall"),
             OperationKind::Upgrade => write!(f, "System Upgrade"),
@@ -46,6 +48,7 @@ impl std::fmt::Display for OperationKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageManager {
     Pacman,
+    AppImage,
     Aur(String),
     System,
 }
@@ -54,6 +57,7 @@ impl std::fmt::Display for PackageManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PackageManager::Pacman => write!(f, "pacman"),
+            PackageManager::AppImage => write!(f, "AppImage (user installation)"),
             PackageManager::Aur(h) => write!(f, "{h} (AUR)"),
             PackageManager::System => write!(f, "system"),
         }
@@ -73,6 +77,24 @@ pub struct TransactionSpec {
 }
 
 impl TransactionSpec {
+    pub fn install_local_package(settings: &Settings, path: &str) -> Self {
+        let mut args = crate::sys::sudo_pacman_args(settings, &["-U"]);
+        args.extend(["--".to_string(), path.to_string()]);
+        Self {
+            operation: OperationKind::InstallFile,
+            manager: PackageManager::Pacman,
+            command: CommandSpec::new("install-local-package", "sudo", &args)
+                .note(format!("Install Arch package file {path}"))
+                .result("Local package installed!", "Local package installation failed.",
+                    "INSTALL: local Arch package install finished"),
+            targets: vec![path.to_string()],
+            requires_root: true,
+            requires_network: true,
+            preview_cmd: Some(CommandSpec::capture("pacman", &["-U", "--print", "--", path])),
+            preview_note: Some("Pacman validates the package and resolves dependencies. Missing dependencies may be downloaded; native package and signature checks remain enabled.".into()),
+        }
+    }
+
     pub fn summary(&self) -> String {
         if self.targets.is_empty() {
             format!("{} via {}", self.operation, self.manager)
@@ -393,7 +415,7 @@ impl TransactionSpec {
                     }
                     PreviewResult {
                         lines,
-                        is_authoritative: true,
+                        is_authoritative: result.is_success(),
                         note: self.preview_note.clone(),
                     }
                 }
@@ -569,7 +591,13 @@ pub fn run_preflight(tx: &TransactionSpec, env: &PreflightEnv) -> PreflightResul
     let mut checks = Vec::new();
 
     // 1. Pacman database lock check
-    let lock_check = if env.lock_exists {
+    let lock_check = if tx.manager == PackageManager::AppImage {
+        PreflightCheck {
+            name: "Database Lock".into(),
+            status: PreflightStatus::Pass,
+            message: "AppImage installation does not use the pacman database".into(),
+        }
+    } else if env.lock_exists {
         if !env.active_pids.is_empty() {
             PreflightCheck {
                 name: "Database Lock".to_string(),
@@ -709,7 +737,35 @@ pub fn run_preflight(tx: &TransactionSpec, env: &PreflightEnv) -> PreflightResul
     checks.push(disk_check);
 
     // 6. Target validation check
-    let target_check = if tx.targets.is_empty() {
+    let target_check = if tx.operation == OperationKind::InstallFile {
+        let validation = if tx.targets.len() == 1 {
+            crate::local::inspect_file(std::path::Path::new(&tx.targets[0])).and_then(|file| {
+                let correct_kind = matches!(
+                    (file.kind, &tx.manager),
+                    (crate::local::FileKind::AppImage, PackageManager::AppImage)
+                        | (crate::local::FileKind::ArchPackage, PackageManager::Pacman)
+                );
+                if correct_kind {
+                    Ok(())
+                } else {
+                    Err("File type changed; select the file again.".into())
+                }
+            })
+        } else {
+            Err("Select exactly one local application file.".into())
+        };
+        PreflightCheck {
+            name: "Targets".into(),
+            status: if validation.is_ok() {
+                PreflightStatus::Pass
+            } else {
+                PreflightStatus::Block
+            },
+            message: validation
+                .err()
+                .unwrap_or_else(|| "Local application file is readable and supported".into()),
+        }
+    } else if tx.targets.is_empty() {
         match tx.operation {
             OperationKind::Install
             | OperationKind::Remove
